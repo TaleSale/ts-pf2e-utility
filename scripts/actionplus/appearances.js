@@ -15,6 +15,11 @@ const validScale = (value, fallback = 1, minimum = 0.2) => {
 function normalizeAppearance(value) {
   const source = value && typeof value === "object" ? value : {};
   return {
+    auto: source.auto === undefined ? Boolean(String(source.effectUuid ?? "").trim()) : Boolean(source.auto),
+    effectUuid: String(source.effectUuid ?? "").trim(),
+    choiceFlag: String(source.choiceFlag ?? "").trim(),
+    choiceValue: String(source.choiceValue ?? "").trim(),
+    priority: Number.isFinite(Number(source.priority)) ? Number(source.priority) : 0,
     name: String(source.name ?? ""),
     actorName: String(source.actorName ?? ""),
     tokenName: String(source.tokenName ?? source.actorName ?? ""),
@@ -43,6 +48,15 @@ function renderControls({ flags, occurrenceIndex = 0 }) {
     ["dynamicTokenImg", "DynamicTokenImage", true],
   ];
   return `<div class="ts-appearance-editor">
+    <div class="form-group"><label>${escapeHtml(localize("Auto"))}</label><div class="form-fields"><input type="checkbox" class="ts-appearance-input" data-field="auto" ${config.auto ? "checked" : ""}></div></div>
+    <fieldset class="ts-appearance-auto-fields" ${config.auto ? "" : 'hidden style="display:none"'}><legend>${escapeHtml(localize("Automatic"))}</legend>
+      <div class="form-group"><label>${escapeHtml(localize("Effect"))}</label><div class="form-fields"><input class="ts-appearance-input ts-appearance-effect" data-field="effectUuid" value="${escapeHtml(config.effectUuid)}" placeholder="UUID / ID"></div></div>
+      <p class="hint">${escapeHtml(localize("EffectHint"))}</p>
+      <div class="ts-appearance-choices"></div>
+      <input type="hidden" class="ts-appearance-input" data-field="choiceFlag" value="${escapeHtml(config.choiceFlag)}">
+      <input type="hidden" class="ts-appearance-input" data-field="choiceValue" value="${escapeHtml(config.choiceValue)}">
+      <div class="form-group"><label>${escapeHtml(localize("Priority"))}</label><div class="form-fields"><input type="number" class="ts-appearance-input" data-field="priority" value="${config.priority}" step="1"></div></div>
+    </fieldset>
     <div class="ts-appearance-drop-zone"><i class="fas fa-user-plus" aria-hidden="true"></i> ${escapeHtml(localize("DropHint"))}</div>
     ${fields.map(([field, label, isImage, inputType = "text"]) => `<div class="form-group"><label>${escapeHtml(localize(label))}</label><div class="form-fields">${isImage
       ? `<file-picker class="ts-appearance-input" data-field="${field}" type="imagevideo" value="${escapeHtml(config[field])}"></file-picker>`
@@ -66,7 +80,7 @@ function readPanel(panel, value) {
     if (input.type === "checkbox") config[input.dataset.field] = input.checked;
     else if (input.type === "number") {
       const minimum = input.dataset.field === "dynamicTokenScale" ? 0.5 : 0.2;
-      config[input.dataset.field] = validScale(input.value, 1, minimum);
+      config[input.dataset.field] = input.dataset.field === "priority" ? Number(input.value) || 0 : validScale(input.value, 1, minimum);
     }
     else config[input.dataset.field] = input.value.trim();
   }
@@ -78,11 +92,9 @@ async function persist(item, occurrenceIndex, panel) {
   configs[occurrenceIndex] = readPanel(panel, configs[occurrenceIndex]);
   await item.update({ [`flags.${MODULE_ID}.${FLAG_KEY}`]: configs }, { render: false });
   const actor = item.actor;
-  const appearanceId = `${item.id}:${occurrenceIndex}`;
-  if (actor?.getFlag(MODULE_ID, ACTOR_STATE_FLAG)?.active === appearanceId) {
-    await applyAppearance(actor, appearanceId, getActorAppearances(actor));
-  } else {
-    actor?.sheet?.render(false);
+  if (actor) {
+    await scheduleAppearance(actor, true);
+    actor.sheet?.render(false);
   }
 }
 
@@ -92,7 +104,31 @@ function activateListeners({ app, item, html, optionIndex, occurrenceIndex = 0 }
   if (!panel) return;
   panel.addEventListener("change", (event) => {
     if (!event.target.closest(".ts-appearance-input")) return;
-    void persist(item, occurrenceIndex, panel);
+    if (event.target.dataset.field === "auto") {
+      const fields = panel.querySelector(".ts-appearance-auto-fields");
+      fields.hidden = !event.target.checked;
+      fields.style.display = event.target.checked ? "" : "none";
+      if (event.target.checked) void refreshChoices(panel, item);
+    }
+    void persist(item, occurrenceIndex, panel).catch(reportAppearanceError);
+    if (event.target.dataset.field === "effectUuid") void refreshChoices(panel, item);
+  });
+  void refreshChoices(panel, item);
+  panel.querySelector(".ts-appearance-effect").addEventListener("dragover", (event) => event.preventDefault());
+  panel.querySelector(".ts-appearance-effect").addEventListener("drop", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      const data = TextEditor.getDragEventData(event);
+      if (data.type !== "Item") return;
+      const effect = await Item.implementation.fromDropData(data);
+      if (effect?.type !== "effect") return ui.notifications.warn(localize("EffectOnly"));
+      event.target.value = effect.sourceId || effect._stats?.compendiumSource || effect.uuid;
+      panel.querySelector('[data-field="choiceFlag"]').value = "";
+      panel.querySelector('[data-field="choiceValue"]').value = "";
+      await persist(item, occurrenceIndex, panel);
+      await refreshChoices(panel, item);
+    } catch (error) { reportAppearanceError(error); }
   });
   const dropZone = panel.querySelector(".ts-appearance-drop-zone");
   let importing = false;
@@ -178,7 +214,7 @@ function readOriginal(actor) {
   };
 }
 
-async function applyAppearance(actor, appearanceId, appearances) {
+async function applyAppearance(actor, appearanceId, appearances, statePatch = {}) {
   const currentState = actor.getFlag(MODULE_ID, ACTOR_STATE_FLAG) ?? {};
   const liveOriginal = readOriginal(actor);
   const savedOriginal = currentState.original && typeof currentState.original === "object" ? currentState.original : {};
@@ -215,7 +251,7 @@ async function applyAppearance(actor, appearanceId, appearances) {
     "prototypeToken.ring.enabled": data.dynamicRingEnabled,
     "prototypeToken.ring.subject.texture": data.dynamicTokenImg,
     "prototypeToken.ring.subject.scale": data.dynamicTokenScale,
-    [`flags.${MODULE_ID}.${ACTOR_STATE_FLAG}`]: { original, active: appearance?.id ?? "" },
+    [`flags.${MODULE_ID}.${ACTOR_STATE_FLAG}`]: { ...currentState, ...statePatch, original, active: appearance?.id ?? "" },
   };
   await actor.update(update);
 
@@ -245,9 +281,10 @@ function injectSelector(app, html) {
   if (actor.canUserModify instanceof Function ? !actor.canUserModify(game.user, "update") : !actor.isOwner) return;
   const appearances = getActorAppearances(actor);
   if (!appearances.length || root.querySelector(".ts-appearance-selector")) return;
-  const active = actor.getFlag(MODULE_ID, ACTOR_STATE_FLAG)?.active ?? "";
+  const state = actor.getFlag(MODULE_ID, ACTOR_STATE_FLAG) ?? {};
+  const active = state.active ?? "";
   const options = [
-    `<option value="" ${active ? "" : "selected"}>${escapeHtml(localize("Original"))}</option>`,
+    `<option value="" ${!active ? "selected" : ""}>${escapeHtml(localize("Original"))}</option>`,
     ...appearances.map((entry) => `<option value="${escapeHtml(entry.id)}" ${entry.id === active ? "selected" : ""}>${escapeHtml(entry.name)}</option>`),
   ].join("");
   const selectorTitle = actor.type === "npc"
@@ -267,9 +304,15 @@ function injectSelector(app, html) {
   } else if (portrait) portrait.insertAdjacentHTML("afterend", markup);
   else return;
   root.querySelector(".ts-appearance-selector select")?.addEventListener("change", async (event) => {
-    event.currentTarget.disabled = true;
-    try { await applyAppearance(actor, event.currentTarget.value, appearances); }
-    finally { event.currentTarget.disabled = false; }
+    const select = event.currentTarget;
+    select.disabled = true;
+    try {
+      const value = select.value;
+      await queueAppearance(actor, async () => {
+        await syncAppearance(actor, true, { manual: value });
+      });
+    } catch (error) { reportAppearanceError(error); }
+    finally { select.disabled = false; }
   });
 }
 
@@ -283,3 +326,120 @@ registerActionPlusFeature({
 });
 
 Hooks.on("renderActorSheet", injectSelector);
+
+
+function reportAppearanceError(error) {
+  console.error(`${MODULE_ID} | Appearance automation failed`, error);
+  ui.notifications.error(localize("AutomationError"));
+}
+
+function matchesEffect(effect, reference) {
+  const ids = [effect.id, effect.uuid, effect.sourceId, effect._stats?.compendiumSource, effect.flags?.core?.sourceId].filter(Boolean);
+  return ids.some((id) => id === reference || (!reference.includes(".") && id.split(".").at(-1) === reference));
+}
+
+function matchesChoice(effect, config) {
+  if (!config.choiceValue) return true;
+  const selections = effect.flags?.pf2e?.rulesSelections ?? {};
+  const rules = effect.system?.rules ?? [];
+  const values = config.choiceFlag
+    ? [selections[config.choiceFlag], ...rules.filter((rule) => rule.key === "ChoiceSet" && rule.flag === config.choiceFlag).map((rule) => rule.selection)]
+    : [...Object.values(selections), ...rules.filter((rule) => rule.key === "ChoiceSet").map((rule) => rule.selection)];
+  return values.some((value) => value != null && String(value) === config.choiceValue);
+}
+
+function selectAutomaticAppearance(actor, appearances) {
+  return appearances.filter((config) => config.auto && config.effectUuid && (actor.itemTypes?.effect ?? []).some((effect) =>
+    !effect.isExpired && !effect.system?.expired && matchesEffect(effect, config.effectUuid) && matchesChoice(effect, config)
+  )).sort((a, b) => b.priority - a.priority || Number(Boolean(b.choiceValue)) - Number(Boolean(a.choiceValue)))[0];
+}
+
+function mergeAppearanceChoices(entries) {
+  const choices = new Map();
+  for (const entry of entries) {
+    const existing = choices.get(entry.value);
+    if (!existing) choices.set(entry.value, { ...entry });
+    else if (existing.flag !== entry.flag) existing.flag = "";
+  }
+  return [...choices.values()];
+}
+
+async function refreshChoices(panel, item) {
+  const reference = panel.querySelector('[data-field="effectUuid"]').value.trim();
+  const container = panel.querySelector(".ts-appearance-choices");
+  container.replaceChildren();
+  if (!reference || !panel.querySelector('[data-field="auto"]').checked) return;
+  try {
+    const effect = (item.actor?.itemTypes?.effect ?? []).find((entry) => matchesEffect(entry, reference))
+      ?? (reference.includes(".") ? await fromUuid(reference) : game.items?.get(reference));
+    if (panel.querySelector('[data-field="effectUuid"]').value.trim() !== reference) return;
+    const rules = effect?.system?.rules?.filter((rule) => rule.key === "ChoiceSet") ?? [];
+    const entriesByRule = [];
+    for (const rule of rules) {
+      let entries = Array.isArray(rule.choices) ? rule.choices : [];
+      const prepared = effect.rules?.find((entry) => entry.key === "ChoiceSet" && (rule.flag ? entry.flag === rule.flag : entry.slug === rule.slug));
+      const flag = rule.flag || prepared?.flag || "";
+      if (!entries.length && prepared?.inflateChoices && effect.actor) {
+        entries = await prepared.inflateChoices(effect.actor.getRollOptions(), []);
+      }
+      for (const entry of entries) {
+        if (!["string", "number", "boolean"].includes(typeof entry.value)) continue;
+        const label = game.i18n.localize(entry.label || String(entry.value));
+        entriesByRule.push({ flag, value: String(entry.value), label });
+      }
+    }
+    const choices = mergeAppearanceChoices(entriesByRule);
+    if (panel.querySelector('[data-field="effectUuid"]').value.trim() !== reference || !choices.length) return;
+    const flag = panel.querySelector('[data-field="choiceFlag"]');
+    const value = panel.querySelector('[data-field="choiceValue"]');
+    container.innerHTML = `<div class="form-group"><label>${escapeHtml(localize("Variant"))}</label><div class="form-fields"><select><option value="">${escapeHtml(localize("Any"))}</option>${choices.map((entry, index) => `<option value="${index}" ${entry.value === value.value ? "selected" : ""}>${escapeHtml(entry.label)}</option>`).join("")}</select></div></div>`;
+    container.querySelector("select").addEventListener("change", (event) => {
+      const choice = event.target.value === "" ? null : choices[Number(event.target.value)];
+      flag.value = choice?.flag ?? "";
+      value.value = choice?.value ?? "";
+      value.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  } catch (error) {
+    console.warn(`${MODULE_ID} | Could not read appearance effect choices`, error);
+  }
+}
+
+const appearanceQueues = new WeakMap();
+function queueAppearance(actor, operation) {
+  const previous = appearanceQueues.get(actor) ?? Promise.resolve();
+  const pending = previous.catch(() => {}).then(operation);
+  appearanceQueues.set(actor, pending);
+  return pending.finally(() => { if (appearanceQueues.get(actor) === pending) appearanceQueues.delete(actor); });
+}
+
+async function syncAppearance(actor, force = false, patch = {}) {
+  const state = { ...actor.getFlag(MODULE_ID, ACTOR_STATE_FLAG), ...patch };
+  const appearances = getActorAppearances(actor);
+  const match = selectAutomaticAppearance(actor, appearances);
+  // Preserve the manually selected appearance from before automation was enabled.
+  const manual = state.manual ?? state.active ?? "";
+  const target = match?.id ?? (appearances.some((entry) => entry.id === manual) ? manual : "");
+  if (!force && target === (state.active ?? "") && state.mode === "auto") return;
+  if (!appearances.length && !state.active) return;
+  await applyAppearance(actor, target, appearances, { ...patch, mode: "auto", manual });
+}
+
+function scheduleAppearance(actor, force = false) {
+  if (!actor || !["npc", "character"].includes(actor.type) || game.user !== actor.primaryUpdater) return Promise.resolve();
+  return queueAppearance(actor, () => syncAppearance(actor, force));
+}
+
+function syncAllAppearances() {
+  const actors = new Set([...(game.actors ?? []), ...(canvas.tokens?.placeables ?? []).map((token) => token.actor)]);
+  for (const actor of actors) void scheduleAppearance(actor).catch(reportAppearanceError);
+}
+
+for (const hook of ["createItem", "updateItem", "deleteItem"]) {
+  Hooks.on(hook, (item) => {
+    if (["effect", "action"].includes(item.type)) void scheduleAppearance(item.actor, item.type === "action").catch(reportAppearanceError);
+  });
+}
+for (const hook of ["ready", "canvasReady", "updateWorldTime", "updateCombat", "deleteCombat"]) Hooks.on(hook, syncAllAppearances);
+Hooks.on("updateActor", (actor, changes) => {
+  if (!changes.flags?.[MODULE_ID]?.[ACTOR_STATE_FLAG]) void scheduleAppearance(actor).catch(reportAppearanceError);
+});

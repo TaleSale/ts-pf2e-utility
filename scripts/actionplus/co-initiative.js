@@ -3,22 +3,43 @@ import { isActionPlusFeatureEnabled, registerActionPlusFeature } from "./actionp
 
 const FEATURE = "coInitiative";
 const localize = (key) => game.i18n.localize(`${I18N_PREFIX}.ActionPlus.CoInitiative.${key}`);
-const entries = (actor) => (actor?.items?.contents ?? []).flatMap((item) =>
-  ["action", "feat"].includes(item.type) && isActionPlusFeatureEnabled(item, FEATURE)
-    ? item.getFlag(MODULE_ID, FEATURE)?.members ?? [] : []);
+const entries = (actor) => (actor?.items?.contents ?? []).flatMap((item) => {
+  if (!["action", "feat"].includes(item.type)) return [];
+  const members = isActionPlusFeatureEnabled(item, FEATURE) ? item.getFlag(MODULE_ID, FEATURE)?.members ?? [] : [];
+  const automatic = [["mountedCombat", "mountUuid"], ["familiarOwner", "familiarUuid"]].flatMap(([feature, field]) => {
+    const uuid = isActionPlusFeatureEnabled(item, feature) && item.getFlag(MODULE_ID, feature)?.[field];
+    return uuid ? [{ uuid }] : [];
+  });
+  return [...members, ...automatic];
+});
 
 function resolve(uuid) {
   try { return fromUuidSync(uuid); } catch { return null; }
 }
 
-function matchingTokens(scene, reference) {
+export function matchingTokens(scene, reference) {
   const document = resolve(reference.uuid);
+  if (!document && reference.troop && reference.formationId && reference.sceneId === scene?.id) {
+    return (scene.tokens?.contents ?? []).filter((token) => token.flags?.pf2e?.troop?.id === reference.formationId);
+  }
   if (document?.documentName === "Token") return document.parent === scene ? [document] : [];
   if (document?.documentName !== "Actor") return [];
   const tokens = (scene?.tokens?.contents ?? []).filter((token) => token.actor === document
     || token.actor?.uuid === document.uuid || (document.id && token.actorId === document.id));
-  // An actor reference must never silently bind a different copy of an NPC.
-  return tokens.length === 1 ? tokens : [];
+  // Troop actors intentionally have several segments (and possibly several
+  // formations). A token reference still selects one specific formation.
+  return tokens.length === 1 || tokens.every((token) => token.flags?.pf2e?.troop?.id
+    || token.actor?.system?.traits?.value?.includes("troop")) ? tokens : [];
+}
+
+function combatantTokens(combatant) {
+  return combatant.tokens ?? (combatant.token ? [combatant.token] : []);
+}
+
+export function representsToken(combatant, token) {
+  const troop = token.flags?.pf2e?.troop?.id;
+  return combatantTokens(combatant).includes(token) || Boolean(troop
+    && combatant.sceneId === token.parent?.id && combatant.flags?.pf2e?.troop === troop);
 }
 
 export function coInitiativeParents(combat) {
@@ -28,7 +49,7 @@ export function coInitiativeParents(combat) {
     for (const reference of entries(parent.actor)) {
       const tokens = matchingTokens(combat.scene ?? parent.token?.parent, reference);
       for (const child of combatants) {
-        if (child !== parent && child.actor?.uuid !== parent.actor?.uuid && tokens.includes(child.token) && !parents.has(child.id)) parents.set(child.id, parent.id);
+        if (child !== parent && child.actor?.uuid !== parent.actor?.uuid && tokens.some((token) => representsToken(child, token)) && !parents.has(child.id)) parents.set(child.id, parent.id);
       }
     }
   }
@@ -41,6 +62,37 @@ export function coInitiativeParents(combat) {
     if (!visited.has(root)) flattened.set(child, root);
   }
   return flattened;
+}
+
+function refreshTurnMarkers() {
+  if (!globalThis.canvas?.ready) return;
+  for (const token of canvas.tokens?.placeables ?? []) token.renderFlags.set({ refreshTurnMarker: true });
+}
+
+export function isCoInitiativeTokenActive(token, combat = game.combat) {
+  if (!combat?.started || !combat.combatant || !combat.isView) return false;
+  return children(combat, combat.combatant).some((child) => representsToken(child, token));
+}
+
+export function installTurnMarkerWrapper() {
+  const prototype = CONFIG.Token?.objectClass?.prototype;
+  if (!prototype?._refreshTurnMarker || prototype.__tsCoInitiativeMarker) return;
+  prototype.__tsCoInitiativeMarker = true;
+  const original = prototype._refreshTurnMarker;
+  prototype._refreshTurnMarker = function (...args) {
+    if (!isCoInitiativeTokenActive(this.document)) return original.apply(this, args);
+    const enabled = CONFIG.Combat.settings.turnMarker.enabled
+      && this.document.turnMarker.mode !== CONST.TOKEN_TURN_MARKER_MODES.DISABLED;
+    if (enabled) {
+      this.turnMarker ??= this.addChildAt(new foundry.canvas.placeables.tokens.TokenTurnMarker(this), 0);
+      canvas.tokens.turnMarkers.add(this);
+      this.turnMarker.draw();
+    } else if (this.turnMarker) {
+      canvas.tokens.turnMarkers.delete(this);
+      this.turnMarker.destroy();
+      this.turnMarker = null;
+    }
+  };
 }
 
 function children(combat, parent) {
@@ -64,12 +116,50 @@ registerActionPlusFeature({
   id: FEATURE,
   label: `${I18N_PREFIX}.ActionPlus.CoInitiative.FeatureLabel`,
   itemTypes: ["action", "feat"],
-  render: ({ item }) => `<p>${localize("Hint")}</p><div class="ts-co-drop">
-    ${(item.getFlag(MODULE_ID, FEATURE)?.members ?? []).map((entry, index) => `<div>${escapeHtml(entry.name || entry.uuid)} <button type="button" data-co-remove="${index}">${localize("Remove")}</button></div>`).join("")}
+  render: ({ item }) => `<p>${localize("Hint")}</p>
+    <label><input type="checkbox" class="ts-co-leader" ${item.getFlag(MODULE_ID, FEATURE)?.leader ? "checked" : ""}>${localize("Leader")}</label>
+    <div class="ts-co-drop">
+    ${(item.getFlag(MODULE_ID, FEATURE)?.members ?? []).map((entry, index) => `<div data-co-member="${index}">
+      ${escapeHtml(entry.name || entry.uuid)} <button type="button" data-co-remove="${index}">${localize("Remove")}</button>
+      <label><input type="checkbox" data-co-troop="${index}" ${entry.troop ? "checked" : ""}>${localize("Troop")}</label>
+      ${entry.troop ? `<div class="ts-co-bonds" data-co-bonds="${index}"><p>${localize("Bonds")}</p>
+        ${(entry.bonds ?? []).map((bond, bi) => `<div>${escapeHtml(bond.name || bond.uuid)} <button type="button" data-co-bond-remove="${bi}">${localize("Remove")}</button></div>`).join("")}
+        <input type="text" class="ts-co-bond-uuid" placeholder="${localize("BondPlaceholder")}"><button type="button" class="ts-co-bond-add">${localize("Add")}</button></div>` : ""}
+    </div>`).join("")}
     <input type="text" class="ts-co-uuid" placeholder="${localize("Placeholder")}"><button type="button" class="ts-co-add">${localize("Add")}</button></div>`,
   activateListeners: ({ html, item, optionIndex }) => {
     const panel = html.querySelector(`[data-feature-id="${FEATURE}"][data-option-index="${optionIndex}"]`);
     if (!panel) return;
+    panel.querySelector(".ts-co-leader")?.addEventListener("change", (event) => item.setFlag(MODULE_ID, FEATURE, { leader: event.target.checked }));
+    async function updateMember(index, patch) {
+      const members = foundry.utils.deepClone(item.getFlag(MODULE_ID, FEATURE)?.members ?? []);
+      if (!members[index]) return;
+      Object.assign(members[index], patch);
+      const token = resolve(members[index].uuid);
+      if (members[index].troop && token?.documentName === "Token" && token.flags?.pf2e?.troop?.id) {
+        Object.assign(members[index], { formationId: token.flags.pf2e.troop.id, sceneId: token.parent.id });
+      }
+      await item.setFlag(MODULE_ID, FEATURE, { members });
+    }
+    for (const checkbox of panel.querySelectorAll("[data-co-troop]")) checkbox.addEventListener("change", () => updateMember(Number(checkbox.dataset.coTroop), { troop: checkbox.checked }));
+    for (const area of panel.querySelectorAll("[data-co-bonds]")) {
+      const index = Number(area.dataset.coBonds);
+      const bonds = () => item.getFlag(MODULE_ID, FEATURE)?.members?.[index]?.bonds ?? [];
+      async function addBond(uuid) {
+        let ability;
+        try { ability = await fromUuid(String(uuid).trim()); } catch { /* Invalid UUID. */ }
+        if (ability?.documentName !== "Item" || !["action", "feat"].includes(ability.type)) return ui.notifications.warn(localize("InvalidBond"));
+        if (!bonds().some((bond) => bond.uuid === ability.uuid)) await updateMember(index, { bonds: [...bonds(), { uuid: ability.uuid, name: ability.name }] });
+      }
+      area.querySelector(".ts-co-bond-add").addEventListener("click", () => addBond(area.querySelector(".ts-co-bond-uuid").value));
+      area.addEventListener("drop", async (event) => {
+        event.preventDefault(); event.stopPropagation();
+        let data;
+        try { data = JSON.parse(event.dataTransfer.getData("text/plain")); } catch { return; }
+        if (data?.uuid) await addBond(data.uuid);
+      });
+      for (const button of area.querySelectorAll("[data-co-bond-remove]")) button.addEventListener("click", () => updateMember(index, { bonds: bonds().filter((_, bi) => bi !== Number(button.dataset.coBondRemove)) }));
+    }
     panel.querySelector(".ts-co-add")?.addEventListener("click", () => saveMember(item, panel.querySelector(".ts-co-uuid").value));
     panel.addEventListener("dragover", (event) => event.preventDefault());
     panel.addEventListener("drop", async (event) => {
@@ -93,7 +183,9 @@ export function installCombatWrappers() {
   prototype.__tsCoInitiative = true;
   const setup = prototype.setupTurns;
   prototype.setupTurns = function (...args) {
-    const activeId = this.combatant?.id;
+    // Foundry also calls setupTurns while constructing temporary encounter
+    // clones, before turns exists. The combatant getter assumes that array.
+    const activeId = this.turns?.[this.turn]?.id;
     const turns = setup.apply(this, args);
     const parents = coInitiativeParents(this);
     this.turns = turns.filter((combatant) => !parents.has(combatant.id));
@@ -149,8 +241,12 @@ async function syncCombats() {
       for (const parent of combat.combatants.contents) {
         for (const reference of entries(parent.actor)) {
           for (const token of matchingTokens(combat.scene ?? parent.token?.parent, reference)) {
-            if (!combat.combatants.some((entry) => entry.tokenId === token.id && entry.sceneId === token.parent.id)) {
-              pending.set(token.uuid, { tokenId: token.id, actorId: token.actorId, sceneId: token.parent.id, hidden: token.hidden });
+            if (!combat.combatants.some((entry) => representsToken(entry, token))) {
+              const troop = token.flags?.pf2e?.troop?.id;
+              const key = troop ? `${token.parent.id}:troop:${troop}` : token.uuid;
+              pending.set(key, troop
+                ? { sceneId: token.parent.id, hidden: token.hidden, flags: { pf2e: { troop } } }
+                : { tokenId: token.id, actorId: token.actorId, sceneId: token.parent.id, hidden: token.hidden });
             }
           }
         }
@@ -174,6 +270,7 @@ async function syncCombats() {
     ui.combat?.render();
   }
   hudTracker?.render?.();
+  refreshTurnMarkers();
 }
 
 export function renderCoInitiative(app, html) {
@@ -208,7 +305,13 @@ export function renderCoInitiative(app, html) {
 }
 
 Hooks.once("init", installCombatWrappers);
+Hooks.once("ready", installTurnMarkerWrapper);
 Hooks.once("ready", scheduleSync);
+Hooks.on("canvasReady", scheduleSync);
+for (const hook of ["updateCombat", "deleteCombat"]) Hooks.on(hook, refreshTurnMarkers);
+Hooks.on("updateToken", (token, changes) => {
+  if (changes.flags || "actorId" in changes || "actorLink" in changes) scheduleSync();
+});
 for (const hook of ["createCombatant", "deleteCombatant", "updateCombatant", "createToken", "deleteToken"]) Hooks.on(hook, scheduleSync);
 for (const hook of ["createItem", "updateItem", "deleteItem"]) Hooks.on(hook, (item) => {
   if (item.actor && ["action", "feat"].includes(item.type)) scheduleSync();

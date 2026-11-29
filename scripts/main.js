@@ -63,3 +63,5 @@ registerGame(createFishingGameDefinition());
 initializeModuleRuntime();
 
 import "./actionplus/co-initiative.js";
+import "./actionplus/skirmish.js";
+import "./actionplus/skirmish-rout.js";

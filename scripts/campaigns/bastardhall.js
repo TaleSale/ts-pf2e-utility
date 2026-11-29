@@ -409,7 +409,7 @@ function createDefaultMementos() {
 
 function createDefaultData() {
   return {
-    version: 30,
+    version: 31,
     phobias: [],
     inventory: [],
     sideQuests: [],
@@ -871,7 +871,13 @@ function normalizeData(raw) {
   if (storedVersion < 29) data.phobias = normalizeArray(data.phobias).map((entry) => entry ? { effectSystem: null, ...entry } : entry);
   if (storedVersion < 30) data.phobias = normalizeArray(data.phobias).map((entry) => entry ? { presetId: "", outdoors: false, ...entry } : entry);
   data.phobias = normalizePhobias(data.phobias);
-  data.version = 30;
+  if (storedVersion < 31) {
+    for (const entry of data.phobias) {
+      if (entry.presetId === "acrophobia" && entry.name === "Боязнь Высоты") entry.name = "Акрофобия";
+      if (entry.presetId === "fear-of-loss" && entry.name === "Потеря близких") entry.name = "Тантофобия";
+    }
+  }
+  data.version = 31;
   data.inventory = stackInventoryEntries(data.inventory);
   if (storedVersion < 19) data.investigations = [];
   if (storedVersion < 20) data.mementos = normalizeArray(data.mementos).map((memento) => ({ regionUuids: "", ...memento }));
@@ -2363,11 +2369,12 @@ async function reconcilePhobiaEffects(data, enabled) {
       return typeof key === "string" && key.startsWith("phobia:") && !keys.has(key);
     }) ?? [];
     if (obsolete.length) await actor.deleteEmbeddedDocuments("Item", obsolete.map((item) => item.id));
-    const environment = phobias.some((entry) => ["nyctophobia", "arachnophobia"].includes(entry.presetId)) ? phobiaEnvironment(actor) : {};
+    const environment = phobias.some((entry) => ["nyctophobia", "arachnophobia", "acrophobia"].includes(entry.presetId)) ? phobiaEnvironment(actor) : {};
     for (const phobia of phobias) {
       // Without a viewed token, preserve the last known light penalty.
       const previous = managedEffect(actor, `phobia:${phobia.id}`)?._source?.system?.rules ?? [];
       const localEnvironment = { ...environment,
+        elevated: environment.elevated ?? previous.some((rule) => rule.key === "GrantItem" && rule.uuid === "Compendium.pf2e.conditionitems.Item.TBSHQspnbcqxsmjL"),
         light: environment.light ?? Math.abs(Number(previous.find((rule) => rule.selector === "will")?.value ?? 0)),
         outdoors: previous.find((rule) => rule.key === "RollOption" && rule.option === "bastardhall:outdoors")?.value ?? phobia.outdoors,
       };

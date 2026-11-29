@@ -90,10 +90,10 @@ function harness() {
   return { context, api: context.api, hero, ally, spider, monster, add, data, combat, message, emit, errors, warnings, rolls, get rollCount() { return rollCount; }, flush: context.flush, disable: () => { enabled = false; } };
 }
 
-test('nine distinct presets and valid standard rule shapes; swim only and Aid/flanking blocked', () => {
+test('eleven distinct presets and valid standard rule shapes; swim only and Aid/flanking blocked', () => {
   const h = harness();
-  assert.equal(h.api.PHOBIA_PRESETS.length, 9);
-  assert.equal(new Set(h.api.PHOBIA_PRESETS.map(e => e.id)).size, 9);
+  assert.equal(h.api.PHOBIA_PRESETS.length, 11);
+  assert.equal(new Set(h.api.PHOBIA_PRESETS.map(e => e.id)).size, 11);
   const swim = h.api.presetRules(h.add('thalassophobia'))[0];
   assert.equal(swim.value, -2); assert.equal(swim.type, 'status'); assert.equal(swim.selector, 'athletics'); assert.equal(swim.predicate[0], 'action:swim');
   const betrayal = h.api.presetRules(h.add('proditiophobia'));
@@ -297,4 +297,48 @@ test('actual applyDamage observer transports per-application fire metadata throu
   assert.equal(originalOptions.size,1);
   assert.equal(h.context.game.messages.at(-1).getFlag(MODULE,'phobiaDamage').fire,true);
   assert.deepEqual(h.errors,[]);
+});
+
+
+test('height threshold grants temporary frightened only above 10', () => {
+  const h = harness(), entry = h.add('acrophobia');
+  const token = { actor: h.hero, center: { x: 0, y: 0 }, document: { elevation: 10 } };
+  h.context.canvas.tokens.placeables.push(token);
+  assert.equal(h.api.presetRules(entry, h.api.phobiaEnvironment(h.hero)).length, 0);
+  token.document.elevation = 11;
+  const rules = h.api.presetRules(entry, h.api.phobiaEnvironment(h.hero));
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].inMemoryOnly, true);
+  assert.equal(rules[0].uuid, 'Compendium.pf2e.conditionitems.Item.TBSHQspnbcqxsmjL');
+  token.document.elevation = 0;
+  assert.equal(h.api.presetRules(entry, h.api.phobiaEnvironment(h.hero)).length, 0);
+});
+
+test('loss of loved ones reacts to allied dying tiers, ignores self/enemies and cleans up', async () => {
+  const h = harness(); h.add('fear-of-loss');
+  const dying = value => ({ type: 'condition', system: { slug: 'dying', value: { value } } });
+  await h.hero.createEmbeddedDocuments('Item', [dying(3)]);
+  await h.spider.createEmbeddedDocuments('Item', [dying(4)]);
+  await h.flush();
+  assert.equal(h.hero.getCondition('frightened'), undefined);
+  await h.ally.createEmbeddedDocuments('Item', [dying(1)]);
+  await h.flush();
+  assert.equal(h.hero.getCondition('frightened').value, 1);
+  await h.ally.getCondition('dying').update({ 'system.value.value': 2 });
+  await h.flush();
+  assert.equal(h.hero.getCondition('frightened').value, 1);
+  await h.ally.getCondition('dying').update({ 'system.value.value': 3 });
+  await h.flush();
+  assert.equal(h.hero.getCondition('frightened').value, 2);
+  await h.ally.getCondition('dying').update({ 'system.value.value': 4 });
+  await h.flush();
+  assert.equal(h.hero.items.filter(i => i.slug === 'frightened').length, 1);
+  await h.hero.getCondition('frightened').update({ 'system.value.value': 1 });
+  await h.ally.getCondition('dying').update({ name: 'Renamed' });
+  await h.flush();
+  assert.equal(h.hero.getCondition('frightened').value, 1);
+  h.data.phobias = []; h.api.invalidatePhobiaRuntime();
+  await h.context.reconcile();
+  assert.equal(h.hero.getCondition('frightened'), undefined);
+  assert.equal(h.errors.length, 0);
 });

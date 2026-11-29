@@ -12,6 +12,8 @@ const slowed = conditionLink("slowed", "Замедлен 1");
 const sickened = conditionLink("sickened", "Тошнота 1");
 const strike = "@UUID[Compendium.pf2e.actionspf2e.Item.VjxZFuUXrCU94MWR]{Удар}";
 export const PHOBIA_PRESETS = Object.freeze([
+  { id: "acrophobia", name: "Акрофобия", description: `<p>Персонаж боится высоты и получает состояние ${frightened}, если находится на высоте выше 10.</p>` },
+  { id: "fear-of-loss", name: "Тантофобия", description: `<p>Персонаж боится потерять близких. Когда союзник получает состояние При смерти 1 или При смерти 2, он становится ${frightened}. Когда союзник получает При смерти 3 или При смерти 4, он становится ${conditionLink("frightened", "Напуган 2")}.</p>` },
   { id: "thalassophobia", name: "Талассофобия", description: '<p>Персонаж боится глубоких водоёмов и получает штраф состояния −2 к проверкам @UUID[Compendium.pf2e.actionspf2e.Item.c8TGiZ48ygoSPofx]{Плыть}.</p>' },
   { id: "pyrophobia", name: "Пирофобия", description: `<p>Персонаж боится огня и получает состояние ${frightened} каждый раз, когда получает урон огнём.</p>` },
   { id: "enochlophobia", name: "Энохлофобия", description: `<p>Персонаж боится толпы и получает состояние ${frightened} каждый раз, когда получает состояние ${offGuard}.</p>` },
@@ -31,8 +33,10 @@ export function presetPhobia(id, actorUuid) {
     outdoors: false, effectSystem: { rules: [] } };
 }
 
-export function presetRules(entry, { light = 0, spiders = false, outdoors = entry.outdoors } = {}) {
+export function presetRules(entry, { light = 0, spiders = false, elevated = false, outdoors = entry.outdoors } = {}) {
   switch (entry.presetId) {
+    case "acrophobia": return elevated
+      ? [{ key: "GrantItem", uuid: `Compendium.pf2e.conditionitems.Item.${CONDITION_IDS.frightened}`, inMemoryOnly: true }] : [];
     case "thalassophobia": return [{ key: "FlatModifier", slug: "bastardhall-thalassophobia", selector: "athletics", type: "status", value: -2, predicate: ["action:swim"] }];
     case "nyctophobia": return light ? [{ key: "FlatModifier", selector: "will", type: "status", value: -light }] : [];
     case "proditiophobia": return [
@@ -86,7 +90,8 @@ export function tokenLightPenalty(token) {
 }
 export function phobiaEnvironment(actor) {
   const tokens = globalThis.canvas?.ready ? (canvas.tokens?.placeables ?? []).filter((token) => token.actor?.uuid === actor.uuid) : [];
-  return { light: tokens.length ? Math.max(...tokens.map(tokenLightPenalty)) : null, spiders: spiderCombat(actor) };
+  return { light: tokens.length ? Math.max(...tokens.map(tokenLightPenalty)) : null, spiders: spiderCombat(actor),
+    elevated: tokens.length ? tokens.some((token) => Number(token.document?.elevation ?? 0) > 10) : null };
 }
 
 let api;
@@ -184,7 +189,7 @@ async function reconcileRuntime() {
   const enabled = active();
   await cleanupPhobiaConditions(data, enabled);
   if (!enabled) return;
-  const environmentSignature = JSON.stringify(data.phobias.filter((entry) => ["nyctophobia", "arachnophobia", "agoraphobia"].includes(entry.presetId)).map((entry) => {
+  const environmentSignature = JSON.stringify(data.phobias.filter((entry) => ["nyctophobia", "arachnophobia", "agoraphobia", "acrophobia"].includes(entry.presetId)).map((entry) => {
     const actor = game.actors?.get(entry.actorUuid.split(".").at(-1));
     return [entry.id, entry.outdoors, actor ? phobiaEnvironment(actor) : null];
   }));
@@ -227,7 +232,20 @@ function webItem(item) {
   return /^(web|webbed|web-trap|web-attack|entangling-web|effect-web|effect-webbed)$/.test(item.slug ?? item.system?.slug ?? "")
     || /^(web|webbed|web trap|web attack|entangling web|паутина|в паутине|опутан паутиной|эффект: паутина)(?:\s|$|[:(])/i.test(item.name ?? "");
 }
+async function observeDying(item) {
+  if (!active() || item.type !== "condition" || item.slug !== "dying" || !item.parent) return;
+  const value = Number(item.system.value?.value ?? 0);
+  if (value < 1 || value > 4) return;
+  for (const actor of game.actors?.contents ?? []) {
+    const entry = entryFor(actor, "fear-of-loss");
+    if (entry && actor.uuid !== item.parent.uuid && actor.isAllyOf?.(item.parent)) {
+      await ensurePhobiaCondition(actor, entry, "frightened", value >= 3 ? 2 : 1);
+    }
+  }
+}
+
 async function onItem(item, created) {
+  if (created) await observeDying(item);
   if (!active() || item.parent?.type !== "character") return;
   const actor = item.parent;
   if (conditionItem(item) && item.slug === "persistent-damage" && item.system.persistent?.damageType === "bleed") {
@@ -390,7 +408,11 @@ export function installPhobiaRuntime(callbacks) {
   Hooks.on("updateToken", (_token, change) => { if (["x", "y", "elevation", "light", "actorId", "name", "disposition"].some((key) => key in change)) schedulePhobiaRuntime(); });
   Hooks.on("updateActor", (actor) => { if (active() && entryFor(actor, "enochlophobia")) void enqueue(() => observeOffGuard(actor)); });
   Hooks.on("createItem", (item) => { if (active()) void enqueue(() => onItem(item, true)); });
-  Hooks.on("updateItem", (item) => { if (active() && conditionItem(item)) void enqueue(() => onItem(item, false)); });
+  Hooks.on("updateItem", (item, change) => {
+    if (!active()) return;
+    if ("system.value.value" in change || change.system?.value?.value !== undefined) void enqueue(() => observeDying(item));
+    if (conditionItem(item)) void enqueue(() => onItem(item, false));
+  });
   Hooks.on("deleteItem", (item) => { if (active() && item.parent?.type === "character") void enqueue(() => observeOffGuard(item.parent)); });
   Hooks.on("preCreateItem", (item) => {
     if (!game.settings.get(MODULE_ID, "enableBastardhallSheet") || !entryFor(item.parent, "proditiophobia")) return;

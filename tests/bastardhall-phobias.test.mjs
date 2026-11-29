@@ -38,7 +38,7 @@ function harness() {
 test('old worlds, indexed arrays, custom descriptions, and fresh/reset defaults', () => {
   const { api } = harness();
   const old = api.normalizeData({ version: 27, collections: { arts: 9 } });
-  assert.equal(old.version, 30);
+  assert.equal(old.version, 31);
   assert.equal(old.phobias.length, 0);
   assert.equal(old.collections.arts, 9);
   const migrated = api.normalizeData({ version: 27, phobias: { 0: { id: 'custom', actorUuid: 'Actor.hero', description: '<p>Свой штраф</p>' }, 1: null } });

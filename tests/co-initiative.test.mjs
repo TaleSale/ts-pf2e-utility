@@ -176,3 +176,124 @@ test("sync creates linked minions and eidolons through the Combatant API, bypass
   assert.equal(minion.ends, 1);
   assert.equal(eidolon.ends, 1);
 });
+
+function troop(h, id, size = 3, base = null) {
+  const entry = h.member(id);
+  entry.sceneId = h.combat.scene.id = "scene";
+  entry.flags.pf2e.troop = id;
+  entry.actor.id = base?.id ?? id;
+  entry.actor.system = { traits: { value: ["troop"] } };
+  const tokens = [entry.token];
+  for (let i = 1; i < size; i++) {
+    const token = { ...entry.token, uuid: `${entry.token.uuid}-${i}` };
+    h.combat.scene.tokens.contents.push(token);
+    tokens.push(token);
+  }
+  for (const token of tokens) {
+    token.actorId = base?.id ?? entry.actor.id;
+    token.flags = { pf2e: { troop: { id } } };
+    token.turnMarker = { mode: 1 };
+  }
+  entry.tokens = tokens;
+  entry.initiative = null;
+  return entry;
+}
+
+test("actor references bind multiple troop formations; any segment selects its whole formation", () => {
+  const h = harness();
+  const owner = h.member("owner");
+  const first = troop(h, "first"), second = troop(h, "second", 4, first.actor);
+  owner.actor.items.contents.push({ type: "action", enabled: true, getFlag: () => ({ members: [{ uuid: first.actor.uuid }] }) });
+  assert.equal(h.context.coInitiativeParents(h.combat).size, 2);
+  assert.deepEqual(Array.from(h.combat.setupTurns(), (entry) => entry.id), ["owner"]);
+  // A non-primary segment is represented by the same combatant.
+  owner.actor.items.contents = [];
+  h.link(owner, { token: first.tokens[0] });
+  const primary = first.token;
+  first.token = first.tokens[1];
+  assert.equal(h.context.coInitiativeParents(h.combat).get(first.id), owner.id);
+  assert.equal(h.context.coInitiativeParents(h.combat).has(second.id), false);
+  first.token = primary;
+});
+
+test("sync creates exactly one native troop combatant per formation and reuses existing formations", async () => {
+  const h = harness();
+  const owner = h.member("owner"); owner.initiative = null;
+  const first = troop(h, "first"), second = troop(h, "second", 4, first.actor);
+  owner.actor.items.contents.push({ type: "action", enabled: true, getFlag: () => ({ members: [{ uuid: first.actor.uuid }] }) });
+  h.combat.combatants.contents = [owner, first];
+  h.combat.setupTurns();
+  let creations = 0;
+  h.context.CONFIG.Combatant = { documentClass: { async createDocuments(data, options) {
+    creations++;
+    assert.equal(options.parent, h.combat);
+    assert.equal(data.length, 1);
+    assert.equal(data[0].flags.pf2e.troop, "second");
+    assert.equal(data[0].tokenId, undefined);
+    assert.equal(data[0].actorId, undefined);
+    h.combat.combatants.contents.push(second);
+  } } };
+  h.context.game.users = { activeGM: { id: "gm" } };
+  h.context.game.combats = { contents: [h.combat] };
+  h.context.ui = { combat: { render() {} } };
+  await h.context.syncCombats();
+  await h.context.syncCombats();
+  assert.equal(creations, 1);
+  await h.combat._onEndTurn(owner, { round: 1 });
+  assert.equal(first.ends, 1); assert.equal(second.ends, 1);
+});
+
+test("native turn markers cover every allied troop segment, respect disabled mode, and clear on turn change", () => {
+  const h = harness();
+  const owner = h.member("owner"), ally = troop(h, "ally"), enemy = troop(h, "enemy");
+  h.link(owner, ally);
+  h.combat.setupTurns(); h.combat.isView = true;
+  h.context.game.combat = h.combat;
+  h.context.canvas = { tokens: { turnMarkers: new Set() } };
+  h.context.CONST = { TOKEN_TURN_MARKER_MODES: { DISABLED: 0 } };
+  h.context.CONFIG.Combat.settings = { turnMarker: { enabled: true } };
+  class Marker { draw() { this.drawn = true; } destroy() { this.destroyed = true; } }
+  class Token {
+    constructor(document) { this.document = document; }
+    addChildAt(marker) { return marker; }
+    _refreshTurnMarker() {
+      this.nativeRefresh = true;
+      this.turnMarker?.destroy(); this.turnMarker = null;
+      h.context.canvas.tokens.turnMarkers.delete(this);
+    }
+  }
+  h.context.CONFIG.Token = { objectClass: Token };
+  h.context.foundry = { canvas: { placeables: { tokens: { TokenTurnMarker: Marker } } } };
+  h.context.installTurnMarkerWrapper();
+  const tokens = ally.tokens.map((document) => new Token(document));
+  for (const token of tokens) { token._refreshTurnMarker(); assert.equal(token.turnMarker.drawn, true); }
+  for (const token of enemy.tokens) assert.equal(h.context.isCoInitiativeTokenActive(token), false);
+  tokens[0].document.turnMarker.mode = 0;
+  tokens[0]._refreshTurnMarker(); assert.equal(tokens[0].turnMarker, null);
+  h.combat.turn = 1;
+  for (const token of tokens) { token._refreshTurnMarker(); assert.equal(token.turnMarker, null); }
+  assert.equal(h.context.canvas.tokens.turnMarkers.size, 0);
+  h.combat.turn = 0; h.combat.started = false;
+  assert.equal(h.context.isCoInitiativeTokenActive(ally.token), false);
+});
+
+test("mount and familiar settings automatically share initiative without a co-initiative option", () => {
+  const { context, combat, member } = harness();
+  const owner = member("owner", "character"), mount = member("mount"), familiar = member("familiar", "familiar");
+  context.isActionPlusFeatureEnabled = (item, feature) => item.feature === feature;
+  owner.actor.items.contents.push(
+    { type: "action", feature: "mountedCombat", getFlag: (_scope, key) => key === "mountedCombat" ? { mountUuid: mount.token.uuid } : undefined },
+    { type: "action", feature: "familiarOwner", getFlag: (_scope, key) => key === "familiarOwner" ? { familiarUuid: familiar.actor.uuid } : undefined },
+  );
+  assert.deepEqual(Array.from(combat.setupTurns(), (entry) => entry.id), ["owner"]);
+  owner.actor.items.contents.shift();
+  assert.deepEqual(Array.from(combat.setupTurns(), (entry) => entry.id), ["owner", "mount"]);
+});
+
+test("initial encounter preparation works before the turns array exists", () => {
+  const { combat, member, link } = harness();
+  const owner = member("owner"), companion = member("companion");
+  link(owner, companion);
+  delete combat.turns;
+  assert.deepEqual(Array.from(combat.setupTurns(), (entry) => entry.id), ["owner"]);
+});
