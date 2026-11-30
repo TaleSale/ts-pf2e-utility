@@ -4,7 +4,7 @@ import vm from "node:vm";
 import { readFileSync } from "node:fs";
 
 const source = readFileSync(new URL("../scripts/actionplus/co-initiative.js", import.meta.url), "utf8")
-  .replace(/^import .*;\r?\n/gm, "").replaceAll("export function", "function");
+  .replace(/^import .*;\r?\n/gm, "").replaceAll("export async function", "async function").replaceAll("export function", "function");
 
 function harness() {
   const documents = new Map();

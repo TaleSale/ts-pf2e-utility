@@ -5424,3 +5424,9 @@ ul[data-option-toggles] > li.ts-automation-toggle-row > .ts-automation-lock > i 
 .tsu-floor-hazard-settings input, .tsu-floor-hazard-settings select { width: 100%; min-width: 0; margin: 0; }
 .tsu-floor-hazard-settings small { font-size: 11px; line-height: 1.4; opacity: .8; }
 .tsu-floor-hazard-settings [hidden] { display: none; }
+.ts-co-heading, .ts-co-member-row { display: flex; align-items: center; gap: 8px; }
+.ts-co-heading > label { margin-left: auto; font-weight: normal; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; }
+.ts-co-member-row > span, .ts-co-member-row > select { flex: 1; min-width: 0; }
+.ts-co-member-row > label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.ts-co-member-row > button { width: auto; flex: 0 0 auto; }
+.ts-co-bonds, .ts-co-implicit { margin: 8px 0; padding: 8px; }

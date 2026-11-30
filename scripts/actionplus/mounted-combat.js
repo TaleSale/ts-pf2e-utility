@@ -514,6 +514,12 @@ Hooks.on("updateToken", (token, changed, options) => {
   const scene = token.parent;
   for (const rider of scene?.tokens?.contents ?? []) {
     const actor = rider.actor;
-    if (actor && ridingEnabled(actor) && getMountedAction(actor)) void syncActor(actor, { scene });
+    if (!actor || !ridingEnabled(actor) || !getMountedAction(actor)) continue;
+    // An unrelated token update must not reposition every rider on the scene.
+    void getMountedPairs(actor, scene).then(async (pairs) => {
+      for (const pair of pairs) if (pair.mount.id === token.id || pair.rider.id === token.id) {
+        await positionRider(pair.rider, pair.mount);
+      }
+    });
   }
 });

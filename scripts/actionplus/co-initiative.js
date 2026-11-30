@@ -3,6 +3,18 @@ import { isActionPlusFeatureEnabled, registerActionPlusFeature } from "./actionp
 
 const FEATURE = "coInitiative";
 const localize = (key) => game.i18n.localize(`${I18N_PREFIX}.ActionPlus.CoInitiative.${key}`);
+export function automaticMembers(actor) {
+  const members = new Map();
+  for (const item of actor?.items?.contents ?? []) {
+    for (const [feature, field, name] of [["mountedCombat", "mountUuid", "mountName"], ["familiarOwner", "familiarUuid", "familiarName"]]) {
+      const config = item.getFlag(MODULE_ID, feature);
+      if (!isActionPlusFeatureEnabled(item, feature) || !config?.[field]) continue;
+      const doc = resolve(config[field]);
+      members.set(config[field], { uuid: config[field], name: doc?.name ?? config[name] ?? config[field], automatic: true });
+    }
+  }
+  return [...members.values()];
+}
 const entries = (actor) => (actor?.items?.contents ?? []).flatMap((item) => {
   if (!["action", "feat"].includes(item.type)) return [];
   const members = isActionPlusFeatureEnabled(item, FEATURE) ? item.getFlag(MODULE_ID, FEATURE)?.members ?? [] : [];
@@ -15,6 +27,16 @@ const entries = (actor) => (actor?.items?.contents ?? []).flatMap((item) => {
 
 function resolve(uuid) {
   try { return fromUuidSync(uuid); } catch { return null; }
+}
+
+export async function loadBondLibrary() {
+  const pack = game.packs.get("pf2e.bestiary-family-ability-glossary");
+  if (!pack) return [];
+  const index = await pack.getIndex({ fields: ["system.slug"] });
+  return index.filter((entry) => entry.system?.slug?.startsWith("special-forces-bond-")
+    || /special forces bond/i.test(entry.name)).map((entry) => ({
+      uuid: `Compendium.${pack.collection}.Item.${entry._id}`, name: entry.name,
+    })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function matchingTokens(scene, reference) {
@@ -119,17 +141,25 @@ registerActionPlusFeature({
   render: ({ item }) => `<p>${localize("Hint")}</p>
     <label><input type="checkbox" class="ts-co-leader" ${item.getFlag(MODULE_ID, FEATURE)?.leader ? "checked" : ""}>${localize("Leader")}</label>
     <div class="ts-co-drop">
+    ${automaticMembers(item.actor).filter((entry) => !(item.getFlag(MODULE_ID, FEATURE)?.members ?? []).some((member) => member.uuid === entry.uuid)).map((entry) => `<div class="ts-co-member-row ts-co-automatic">${escapeHtml(entry.name)}</div>`).join("")}
     ${(item.getFlag(MODULE_ID, FEATURE)?.members ?? []).map((entry, index) => `<div data-co-member="${index}">
-      ${escapeHtml(entry.name || entry.uuid)} <button type="button" data-co-remove="${index}">${localize("Remove")}</button>
+      <div class="ts-co-member-row"><span>${escapeHtml(entry.name || entry.uuid)}</span>
       <label><input type="checkbox" data-co-troop="${index}" ${entry.troop ? "checked" : ""}>${localize("Troop")}</label>
-      ${entry.troop ? `<div class="ts-co-bonds" data-co-bonds="${index}"><p>${localize("Bonds")}</p>
+      ${automaticMembers(item.actor).some((a) => a.uuid === entry.uuid) ? "" : `<button type="button" data-co-remove="${index}">${localize("Remove")}</button>`}</div>
+      ${entry.troop ? `<fieldset class="ts-co-bonds" data-co-bonds="${index}"><legend>${localize("Bonds")}</legend>
         ${(entry.bonds ?? []).map((bond, bi) => `<div>${escapeHtml(bond.name || bond.uuid)} <button type="button" data-co-bond-remove="${bi}">${localize("Remove")}</button></div>`).join("")}
-        <input type="text" class="ts-co-bond-uuid" placeholder="${localize("BondPlaceholder")}"><button type="button" class="ts-co-bond-add">${localize("Add")}</button></div>` : ""}
+        <div class="ts-co-member-row"><select class="ts-co-bond-library"><option value="">${localize("BondLibrary")}</option></select><button type="button" class="ts-co-bond-select">${localize("Add")}</button></div>
+        <input type="text" class="ts-co-bond-uuid" placeholder="${localize("BondPlaceholder")}"><button type="button" class="ts-co-bond-add">${localize("Add")}</button></fieldset>` : ""}
     </div>`).join("")}
     <input type="text" class="ts-co-uuid" placeholder="${localize("Placeholder")}"><button type="button" class="ts-co-add">${localize("Add")}</button></div>`,
   activateListeners: ({ html, item, optionIndex }) => {
     const panel = html.querySelector(`[data-feature-id="${FEATURE}"][data-option-index="${optionIndex}"]`);
     if (!panel) return;
+    const leaderLabel = panel.querySelector(".ts-co-leader")?.closest("label");
+    if (leaderLabel) {
+      panel.firstElementChild.classList.add("ts-co-heading");
+      panel.firstElementChild.append(leaderLabel);
+    }
     panel.querySelector(".ts-co-leader")?.addEventListener("change", (event) => item.setFlag(MODULE_ID, FEATURE, { leader: event.target.checked }));
     async function updateMember(index, patch) {
       const members = foundry.utils.deepClone(item.getFlag(MODULE_ID, FEATURE)?.members ?? []);
@@ -152,6 +182,11 @@ registerActionPlusFeature({
         if (!bonds().some((bond) => bond.uuid === ability.uuid)) await updateMember(index, { bonds: [...bonds(), { uuid: ability.uuid, name: ability.name }] });
       }
       area.querySelector(".ts-co-bond-add").addEventListener("click", () => addBond(area.querySelector(".ts-co-bond-uuid").value));
+      const select = area.querySelector(".ts-co-bond-library");
+      void loadBondLibrary().then((entries) => {
+        for (const bond of entries) select.add(new Option(bond.name, bond.uuid));
+      }).catch((error) => console.error(`${MODULE_ID} | Bond library`, error));
+      area.querySelector(".ts-co-bond-select").addEventListener("click", () => { if (select.value) void addBond(select.value); });
       area.addEventListener("drop", async (event) => {
         event.preventDefault(); event.stopPropagation();
         let data;
@@ -317,3 +352,14 @@ for (const hook of ["createItem", "updateItem", "deleteItem"]) Hooks.on(hook, (i
   if (item.actor && ["action", "feat"].includes(item.type)) scheduleSync();
 });
 Hooks.on("renderApplicationV2", renderCoInitiative);
+
+Hooks.on("renderItemSheet", (app, html) => {
+  const item = app.item ?? app.document;
+  const root = html?.[0] ?? html;
+  if (!root?.querySelector || isActionPlusFeatureEnabled(item, FEATURE)) return;
+  if (!["mountedCombat", "familiarOwner"].some((id) => isActionPlusFeatureEnabled(item, id))) return;
+  root.querySelector(".ts-co-implicit")?.remove();
+  const members = automaticMembers(item.actor);
+  if (members.length) root.querySelector(".ts-utility-feature-blocks")?.insertAdjacentHTML("beforeend",
+    `<fieldset class="ts-co-implicit"><legend>${localize("FeatureLabel")}</legend>${members.map((entry) => `<div class="ts-co-member-row">${escapeHtml(entry.name)}</div>`).join("")}</fieldset>`);
+});

@@ -140,3 +140,40 @@ test('repeated effect choices show once and match either selection slot', () => 
     assert.equal(c.matchesChoice(effect, { choiceFlag: choices[0].flag, choiceValue: choices[0].value }), true);
   }
 });
+
+test('Change Shape suboptions appear in the same list and switch appearances on an action', async () => {
+  const { context: c, user } = harness();
+  const { actor } = actorFixture(user);
+  const rule = { key: 'RollOption', option: 'change-shape', alwaysActive: true, selection: 'pukwudgie',
+    suboptions: [{ label: 'Pukwudgie', value: 'pukwudgie' }, { label: 'Giant porcupine', value: 'porcupine-giant' }] };
+  const action = { id: 'shape', sourceId: 'Compendium.actions.Item.shape', system: { rules: [rule] }, options: [], getFlag: () => [] };
+  actor.itemTypes.action.push(action);
+  const choices = await c.getAppearanceChoices(action);
+  assert.deepEqual(Array.from(choices, choice => choice.label), ['Pukwudgie', 'Giant porcupine']);
+  const configs = actor.itemTypes.action[0].getFlag();
+  configs[2] = { name: 'Pukwudgie', auto: true, effectUuid: action.sourceId, actorImg: 'pukwudgie.webp', choiceFlag: choices[0].flag, choiceValue: choices[0].value };
+  configs[3] = { name: 'Porcupine', auto: true, effectUuid: action.sourceId, actorImg: 'porcupine.webp', choiceFlag: choices[1].flag, choiceValue: choices[1].value };
+  await c.scheduleAppearance(actor);
+  assert.equal(actor.img, 'pukwudgie.webp');
+  rule.selection = 'porcupine-giant';
+  await c.scheduleAppearance(actor);
+  assert.equal(actor.img, 'porcupine.webp');
+  rule.alwaysActive = false;
+  rule.value = false;
+  await c.scheduleAppearance(actor);
+  assert.equal(actor.img, 'original.webp');
+});
+
+test('prepared roll options honor default selection and inactive predicates', () => {
+  const { context: c } = harness();
+  const source = { key: 'RollOption', option: 'change-shape', selection: 'old', alwaysActive: true };
+  const prepared = { ...source, sourceIndex: 0, selection: 'pukwudgie', domain: 'all' };
+  const item = { system: { rules: [source] }, rules: [prepared], actor: { rollOptions: { all: { 'change-shape:pukwudgie': true } } } };
+  const config = { choiceFlag: 'rolloption:change-shape', choiceValue: 'pukwudgie' };
+  assert.equal(c.matchesChoice(item, config), true);
+  item.actor.rollOptions.all = {};
+  assert.equal(c.matchesChoice(item, config), false);
+  item.actor.rollOptions.all['change-shape:pukwudgie'] = true;
+  prepared.ignored = true;
+  assert.equal(c.matchesChoice(item, config), false);
+});

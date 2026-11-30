@@ -312,3 +312,28 @@ test("hazardous placements with no damage warn instead of creating a silent floo
   hooks.preCreateRegion({ updateSource: value => { updated = value; } }, { flags: { [scope]: { spellFloor: { effect: "hazardous", style: "devil", damage: "2d6[fire]", save: "reflex", dc: 20 } } } });
   assert.equal(updated[`flags.${scope}.spellFloor`].damage, "2d6[fire]");
 });
+
+
+test("combined thorn-wall floor preserves damage, movement and cover in one region", () => {
+  const { context, features } = fixture();
+  const config = { placement: true, style: "bushes", effects: ["difficult", "hazardous"], damage: "3d4[piercing]", cover: "standard" };
+  const r = { id: "thorns", toObject: () => ({ flags: { [scope]: { spellFloor: config } } }) };
+  const copy = context.persistentSpellFloorData(r);
+  assert.equal(copy.behaviors[0].system.difficulties.walk, 2);
+  assert.equal(copy.flags[scope].spellFloor.cover, "standard");
+  assert.equal(copy.flags[scope].spellFloor.damage, "3d4[piercing]");
+  assert.equal(context.hazardousRegions({ regions: [copy] }).length, 1);
+  const html = features[0].render({ flags: { spellFloor: config } });
+  assert.match(html, /value="difficult" checked/);
+  assert.match(html, /value="hazardous" checked/);
+  assert.match(html, /value="standard" selected/);
+  assert.match(html, /value="full"/);
+});
+
+test("explicit empty effects do not infer mechanics from visuals; stronger terrain wins", () => {
+  const { context } = fixture();
+  assert.equal(context.spellFloorCombinedBehaviors({ style: "snow", effects: [] }).length, 0);
+  const behaviors = context.spellFloorCombinedBehaviors({ effects: ["difficult", "greaterDifficult", "hazardous", "darkness"] });
+  assert.equal(behaviors.length, 2);
+  assert.equal(behaviors[0].system.difficulties.walk, 3);
+});

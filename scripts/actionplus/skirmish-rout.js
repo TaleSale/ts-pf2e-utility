@@ -24,7 +24,7 @@ const unconscious = (actor) => actor?.hasCondition?.("unconscious") || actor?.is
 function encountersFor(actor) {
   const results = [];
   for (const combat of game.combats?.contents ?? []) {
-    if (!combat.started || !combat.scene) continue;
+    if (!combat.scene) continue;
     const pairs = skirmishPairs(combat.scene);
     const activePairs = pairs.filter(({ leader, segments }) => combat.combatants.contents.some((c) => representsToken(c, leader))
       && combat.combatants.contents.some((c) => segments.some((s) => representsToken(c, s))));
@@ -45,12 +45,17 @@ function immune(actor) {
   return (actor.attributes?.immunities ?? []).some((immunity) => immunity.test?.(options));
 }
 
-async function requestRout(actor, snapshot) {
+export async function requestRout(actor, snapshot) {
   const hp = actor.system?.attributes?.hp?.value;
   const lost = !snapshot.unconscious && unconscious(actor);
   const crossed = crossedThreshold(snapshot.hp, hp, snapshot.thresholds);
   if (!lost && !crossed) return;
-  for (const { combat, combatant, sameTroop, lostLeader } of encountersFor(actor)) {
+  const encounters = snapshot.encounters ? snapshot.encounters.map((entry) => {
+    const combat = game.combats.contents.find((combat) => combat.uuid === entry.combatUuid);
+    const combatant = combat?.combatants.contents.find((combatant) => combatant.id === entry.combatantId);
+    return { ...entry, combat, combatant };
+  }).filter(({ combatant }) => combatant && !combatant.isDefeated) : encountersFor(actor);
+  for (const { combat, combatant, sameTroop, lostLeader } of encounters) {
     if (!(sameTroop && crossed) && !(lostLeader && lost)) continue;
     const troop = combatant.actor;
     if (immune(troop)) continue;
@@ -75,6 +80,16 @@ export function installRoutWrappers() {
     const original = prototype.applyDamage;
     if (!original || Object.hasOwn(prototype, "__tsRoutDamage")) continue;
     prototype.__tsRoutDamage = true;
+    const update = prototype.update;
+    prototype.update = async function (changes = {}, options = {}) {
+      const changesHP = "system.attributes.hp.value" in changes || changes.system?.attributes?.hp?.value !== undefined;
+      if (!changesHP || options.fromTroop || damageContexts.has(this.uuid)) return update.call(this, changes, options);
+      // Capture before NPC._preUpdate mirrors the damage into the other segments.
+      const before = snapshot(this);
+      const result = await update.call(this, changes, { ...options, tsSkirmishRoutHandled: true });
+      if (result) await requestRout(result, before);
+      return result;
+    };
     prototype.applyDamage = async function (args) {
       const uuid = args.token?.actor?.uuid ?? this.uuid;
       let event = foundry.utils.randomID();
@@ -85,7 +100,16 @@ export function installRoutWrappers() {
       const previous = damageContexts.get(uuid);
       const levelOption = [...args.rollOptions ?? []].find((o) => /^origin:level:-?\d+$/.test(o));
       damageContexts.set(uuid, { event, level: args.item?.actor?.level ?? (levelOption ? Number(levelOption.split(":").at(-1)) : null) });
-      try { return await original.call(this, args); }
+      // Synthetic troop actors mirror HP to other segments during _preUpdate.
+      // Capture before PF2e starts that work, not in the later preUpdateActor hook.
+      const before = snapshot(args.token?.actor ?? this);
+      try {
+        const result = await original.call(this, args);
+        // Toolbelt/PF2e call applyDamage on a contextual clone and return that
+        // unchanged clone. Only the token's persisted actor has the new HP.
+        await requestRout(args.token?.actor ?? result ?? this, before);
+        return result;
+      }
       finally { if (previous) damageContexts.set(uuid, previous); else damageContexts.delete(uuid); }
     };
   }
@@ -101,11 +125,13 @@ export function installRoutWrappers() {
 
 function snapshot(actor) {
   return { hp: actor.system?.attributes?.hp?.value, thresholds: foundry.utils.deepClone(actor.system?.attributes?.hp?.thresholds ?? []),
-    unconscious: unconscious(actor), event: foundry.utils.randomID(), ...damageContexts.get(actor.uuid) };
+    encounters: encountersFor(actor).map(({ combat, combatant, sameTroop, lostLeader }) => ({
+      combatUuid: combat.uuid, combatantId: combatant.id, sameTroop, lostLeader,
+    })), unconscious: unconscious(actor), event: foundry.utils.randomID(), ...damageContexts.get(actor.uuid) };
 }
 Hooks.once("ready", installRoutWrappers);
 Hooks.on("preUpdateActor", (actor, changes, options) => {
-  if (options.fromTroop) return; // PF2e mirrors HP to the other segments of this same troop.
+  if (options.fromTroop || options.tsSkirmishRoutHandled || damageContexts.has(actor.uuid)) return; // Handled around applyDamage.
   if ("system.attributes.hp.value" in changes || changes.system?.attributes?.hp?.value !== undefined) options.tsSkirmishRout = snapshot(actor);
 });
 Hooks.on("updateActor", (actor, _changes, options, userId) => {
@@ -135,7 +161,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
       const combat = await fromUuid(state.combatUuid);
       const combatant = combat?.combatants.get(state.combatantId);
       const actor = combatant?.actor;
-      if (!actor || !combat.started || combatant.isDefeated) return;
+      if (!actor || combatant.isDefeated) return;
       if (immune(actor)) { await message.setFlag(MODULE_ID, FLAG, { ...state, resolved: true }); return; }
       const led = skirmishPairs(combat.scene).some(({ leader, segments }) => leaderCanCommand(leader)
         && combat.combatants.contents.some((c) => representsToken(c, leader) && !c.isDefeated)

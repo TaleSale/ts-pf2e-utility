@@ -38,6 +38,15 @@ export function spellFloorEffect(config = {}) {
   if (["hazard-fire", "hazard-acid"].includes(style)) return "hazardous";
   return ["weather-fog", "weather-smoke", "weather-blizzard"].includes(style) || !style ? "concealment" : "difficult";
 }
+export function spellFloorEffects(config = {}) {
+  if (!Array.isArray(config.effects)) return [spellFloorEffect(config)];
+  const effects = [...new Set(config.effects.filter(key => EFFECTS[key]))];
+  return effects.filter(key => !(key === "difficult" && effects.includes("greaterDifficult"))
+    && !(key === "darkness" && effects.includes("greaterDarkness")));
+}
+export function spellFloorCombinedBehaviors(config) {
+  return spellFloorEffects(config).flatMap(effect => spellFloorBehaviors(config.style, effect));
+}
 export function spellFloorBehaviors(style, effect = spellFloorEffect({ style })) {
   if (["darkness", "greaterDarkness"].includes(effect)) return [{
     name: "", type: "adjustDarknessLevel", disabled: false,
@@ -51,7 +60,7 @@ export function spellFloorBehaviors(style, effect = spellFloorEffect({ style }))
 }
 const escapeAttribute = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 function styleOptions(effect, style) {
-  return EFFECTS[effect][2].map(key => `<option value="${key}" ${normalizeSpellFloor(style) === STYLES[key][0] ? "selected" : ""}>${label(STYLES[key][1], STYLES[key][2]).split(" — ")[0]}</option>`).join("");
+  return Object.keys(STYLES).map(key => `<option value="${key}" ${normalizeSpellFloor(style) === STYLES[key][0] ? "selected" : ""}>${label(STYLES[key][1], STYLES[key][2]).split(" — ")[0]}</option>`).join("");
 }
 
 // Region geometry remains authoritative: nothing is copied into Scene floor flags.
@@ -76,7 +85,7 @@ export function tokenInsideSpellFog(token, scene) {
   return [...(scene?.regions ?? [])].some((region) => {
     if (region.flags?.[MODULE_ID]?.[SPELL_FLOOR_FLAG]?.placement) return false;
     const config = region.flags?.[MODULE_ID]?.[SPELL_FLOOR_FLAG];
-    if (!config || spellFloorEffect(config) !== "concealment") return false;
+    if (!config || !spellFloorEffects(config).includes("concealment")) return false;
     const levels = Array.from(region._source?.levels ?? region.levels ?? [], (entry) => entry.id ?? entry);
     if (levels.length && !levels.includes(token.level?.id ?? token.level)) return false;
     const { bottom = null, top = null, topInclusive = false } = region.elevation ?? {};
@@ -91,12 +100,14 @@ registerActionPlusFeature({
   id: "floors", label: "TS_PF2E_UTILITY.SpellFloorsLabel", itemTypes: ["spell", "action", "feat"],
   render: ({ flags }) => {
     const config = flags[SPELL_FLOOR_FLAG] ?? {};
+    const effects = spellFloorEffects(config);
     const effect = spellFloorEffect(config);
     return `<div class="tsu-spell-floor-form">
       <label class="tsu-spell-floor-toggle"><input type="checkbox" data-spell-floor-enabled ${config.enabled !== false ? "checked" : ""}> <span>${label("Включить полы", "Enable floors")}</span></label>
-      <label class="tsu-spell-floor-row"><span>${label("Эффект", "Effect")}</span><select data-spell-floor-effect>${Object.entries(EFFECTS).map(([key, [ru, en]]) => `<option value="${key}" ${effect === key ? "selected" : ""}>${label(ru, en)}</option>`).join("")}</select></label>
+      <fieldset><legend>${label("Эффекты (можно несколько)", "Effects (select multiple)")}</legend>${Object.entries(EFFECTS).map(([key, [ru, en]]) => `<label class="tsu-spell-floor-toggle"><input type="checkbox" data-spell-floor-effect value="${key}" ${effects.includes(key) ? "checked" : ""}> <span>${label(ru, en)}</span></label>`).join("")}</fieldset>
+      <label class="tsu-spell-floor-row"><span>${label("Укрытие", "Cover")}</span><select data-spell-floor-cover>${[["", "Нет", "None"], ["lesser", "Малое", "Lesser"], ["standard", "Стандартное", "Standard"], ["greater", "Большое", "Greater"], ["full", "Полное", "Full"]].map(([key, ru, en]) => `<option value="${key}" ${(config.cover ?? "") === key ? "selected" : ""}>${label(ru, en)}</option>`).join("")}</select></label>
       <label class="tsu-spell-floor-row"><span>${label("Визуал", "Visual")}</span><select data-spell-floor-style>${styleOptions(effect, config.style ?? "mist")}</select></label>
-      <div class="tsu-spell-floor-hazard" data-spell-floor-hazard ${effect !== "hazardous" ? "hidden" : ""}>
+      <div class="tsu-spell-floor-hazard" data-spell-floor-hazard ${!effects.includes("hazardous") ? "hidden" : ""}>
         <label class="tsu-spell-floor-row"><span>${label("Урон", "Damage")}</span><input data-spell-floor-damage placeholder="${label("Введите формулу", "Enter a formula")}" value="${escapeAttribute(config.damage)}"><small>${label("Обязательно: например, 2d6[fire] или 2d6[acid]. Пустое поле не наносит урон.", "Required, e.g. 2d6[fire] or 2d6[acid]. An empty field deals no damage.")}</small></label>
         <label class="tsu-spell-floor-row"><span>${label("Спасбросок", "Saving throw")}</span><select data-spell-floor-save>${[["", "Без спасброска", "None"], ["fortitude", "Стойкость", "Fortitude"], ["reflex", "Рефлекс", "Reflex"], ["will", "Воля", "Will"]].map(([key, ru, en]) => `<option value="${key}" ${config.save === key ? "selected" : ""}>${label(ru, en)}</option>`).join("")}</select></label>
         <label class="tsu-spell-floor-row" data-spell-floor-dc-label ${!config.save ? "hidden" : ""}><span>${label("КС спасброска", "Save DC")}</span><input type="number" min="1" step="1" data-spell-floor-dc value="${Number(config.dc) || 20}"><small>${label("Простой спасбросок: при успехе — половина урона.", "Basic save: half damage on a success.")}</small></label>
@@ -107,19 +118,23 @@ registerActionPlusFeature({
   activateListeners: ({ html, item }) => {
     const panel = html.querySelector('[data-feature-id="floors"]');
     for (const input of panel?.querySelectorAll("input, select") ?? []) input.addEventListener("change", async (event) => {
-      const effect = panel.querySelector("[data-spell-floor-effect]").value;
-      if (event.target.matches("[data-spell-floor-effect]")) panel.querySelector("[data-spell-floor-style]").innerHTML = styleOptions(effect);
-      panel.querySelector("[data-spell-floor-hazard]").hidden = effect !== "hazardous";
+      const changed = event.target;
+      const exclusive = { difficult: "greaterDifficult", greaterDifficult: "difficult", darkness: "greaterDarkness", greaterDarkness: "darkness" };
+      if (changed.matches("[data-spell-floor-effect]") && changed.checked && exclusive[changed.value]) {
+        panel.querySelector(`[data-spell-floor-effect][value="${exclusive[changed.value]}"]`).checked = false;
+      }
+      const effects = [...panel.querySelectorAll("[data-spell-floor-effect]:checked")].map(input => input.value);
+      panel.querySelector("[data-spell-floor-hazard]").hidden = !effects.includes("hazardous");
       const save = panel.querySelector("[data-spell-floor-save]").value;
       panel.querySelector("[data-spell-floor-dc-label]").hidden = !save;
       const damage = panel.querySelector("[data-spell-floor-damage]").value.trim();
-      if (effect === "hazardous" && damage && !(game.pf2e?.DamageRoll ?? Roll).validate(damage)) {
+      if (effects.includes("hazardous") && damage && !(game.pf2e?.DamageRoll ?? Roll).validate(damage)) {
         ui.notifications.warn(label("Некорректная формула урона", "Invalid damage formula"));
         return;
       }
       const height = panel.querySelector("[data-spell-floor-height]").value;
       await item.setFlag(MODULE_ID, SPELL_FLOOR_FLAG, {
-        effect, damage, save, dc: Math.max(1, Number(panel.querySelector("[data-spell-floor-dc]").value) || 20),
+        effects, effect: effects[0] ?? "", cover: panel.querySelector("[data-spell-floor-cover]").value, damage, save, dc: Math.max(1, Number(panel.querySelector("[data-spell-floor-dc]").value) || 20),
         enabled: panel.querySelector("[data-spell-floor-enabled]").checked,
         style: panel.querySelector("[data-spell-floor-style]").value,
         height: height !== "" && Number.isFinite(Number(height)) ? Math.max(0, Number(height)) : null,
@@ -173,7 +188,7 @@ Hooks.on("preCreateRegion", (region, data) => {
   if (!config || config.enabled === false) return;
   const style = normalizeSpellFloor(config.style);
   if (!style) return;
-  if (spellFloorEffect(config) === "hazardous" && !String(config.damage ?? "").trim()) {
+  if (spellFloorEffects(config).includes("hazardous") && !String(config.damage ?? "").trim()) {
     ui.notifications.warn(label("Опасная местность не создана: в настройках «Полы» нужно ввести формулу урона.", "Hazardous floor not created: enter a damage formula in Floors settings."));
     return;
   }
@@ -200,7 +215,7 @@ export function persistentSpellFloorData(region) {
   data.name = `${source.name ?? ""} — ${label("Полы", "Floors")}`;
   data.visibility = CONST.REGION_VISIBILITY.LAYER_UNLOCKED;
   data.displayMeasurements = false;
-  data.behaviors = spellFloorBehaviors(config.style, spellFloorEffect(config));
+  data.behaviors = spellFloorCombinedBehaviors(config);
   data.flags = {
     [MODULE_ID]: { [SPELL_FLOOR_FLAG]: { ...config, placement: false, persistent: true, sourceRegionId: region.id } },
     "pf2e-toolbelt": { targetHelper: { skip: true } },
@@ -231,7 +246,7 @@ function handlesHazards() { return game.user?.isGM && game.users?.activeGM?.id =
 function hazardousRegions(scene) {
   return [...(scene?.regions ?? [])].filter(region => {
     const config = region.flags?.[MODULE_ID]?.[SPELL_FLOOR_FLAG];
-    return config && !config.placement && spellFloorEffect(config) === "hazardous" && config.damage;
+    return config && !config.placement && spellFloorEffects(config).includes("hazardous") && config.damage;
   });
 }
 export function spellFloorContains(region, point) {

@@ -309,16 +309,16 @@
       },
       "Appearances": {
         "Automatic": "Automatic activation",
-        "Effect": "Effect",
-        "EffectHint": "Drop an effect or paste its source UUID / ID. Leave empty for manual selection only. Higher priority wins; on a tie, a specific choice beats any choice.",
+        "Effect": "Effect / action",
+        "EffectHint": "Drop an effect or action, or paste its source UUID / ID. Leave empty for manual selection only. Higher priority wins; on a tie, a specific choice beats any choice.",
         "ChoiceFlag": "Choice key (optional)",
         "ChoiceValue": "Choice value",
         "Priority": "Priority",
         "Any": "Any choice",
-        "Variant": "Effect choice",
+        "Variant": "Choice",
         "Custom": "Enter manually",
         "Auto": "Auto",
-        "EffectOnly": "Drop an Effect item.",
+        "EffectOnly": "Drop an effect or action item.",
         "AutomationError": "Could not switch appearance. See the console for details.",
         "FeatureLabel": "Appearances",
         "DropHint": "Drop an actor here to create a new appearance with its name and image settings.",
@@ -451,7 +451,18 @@
         "Add": "Add",
         "Remove": "Remove",
         "Placeholder": "Actor or token UUID",
-        "Invalid": "Choose another character, NPC, or familiar."
+        "Invalid": "Choose another character, NPC, or familiar.",
+        "BondLibrary": "Choose a Special Forces Bond",
+        "Command": "Take Charge",
+        "CommandHint": "Open the action, adjust its DC and send it to chat. After success, add the troop to the new leader’s co-initiative without transferring old bonds.",
+        "CommandRequirements": "Requirements: You are not leading a troop and are adjacent to an allied troop that began the encounter with a leader but no longer has one.",
+        "CommandEffect": "Attempt Diplomacy against an easy DC for the troop’s level to take command. This costs 2 actions.",
+        "CommandSuccessLabel": "Success.",
+        "CommandSuccess": "You lead the troop until the encounter ends and immediately Step into its space. It gains no special actions or skirmish bonds from either leader. Add it to the new leader’s co-initiative without bonds; clear its old bonds and previous leader link.",
+        "CommandFailureLabel": "Failure.",
+        "CommandFailure": "You cannot lead the troop.",
+        "CommandCriticalFailureLabel": "Critical Failure.",
+        "CommandCriticalFailure": "You cannot lead the troop, and it must immediately attempt a rout check."
       }
     }
   }

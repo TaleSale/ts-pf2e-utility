@@ -19,12 +19,12 @@ function harness() {
   });
   for (const file of ["skirmish", "skirmish-rout"]) {
     // Each ES module has its own lexical scope; expose only functions under test.
-    const source = readFileSync(new URL(`../scripts/actionplus/${file}.js`, import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "").replaceAll("export function", "function");
-    vm.runInContext(`{ ${source}\nObject.assign(globalThis, { ${file === "skirmish" ? "insideSegments, skirmishPairs, installSkirmishMovement, leaderCanCommand, syncSkirmishes" : "routDC, crossedThreshold, requestRout"} }); }`, context);
+    const source = readFileSync(new URL(`../scripts/actionplus/${file}.js`, import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "").replaceAll("export async function", "async function").replaceAll("export function", "function");
+    vm.runInContext(`{ ${source}\nObject.assign(globalThis, { ${file === "skirmish" ? "insideSegments, skirmishPairs, installSkirmishMovement, leaderCanCommand, syncSkirmishes" : "routDC, crossedThreshold, requestRout, snapshot, installRoutWrappers"} }); }`, context);
   }
   function token(id, x, y, width = 1, height = 1) {
     const value = { id, uuid: id, x, y, width, height, elevation: 0, parent: scene, flags: {}, canUserModify: () => true,
-      actor: { items: { contents: [] } } };
+      actor: { items: { contents: [] } }, async update(changes) { Object.assign(this, changes); } };
     documents.set(id, value); scene.tokens.contents.push(value); return value;
   }
   function pair(leader, segment) {
@@ -145,5 +145,84 @@ test("bonds are temporary, deduplicated, and never remove an ordinary ability", 
   leader.actor.hasCondition = () => false;
   await context.syncSkirmishes(); assert.equal(creates, 2);
   context.game.combats.contents = [];
+  await context.syncSkirmishes(); assert.equal(deletes, 1);
+  config.members = [];
   await context.syncSkirmishes(); assert.equal(deletes, 2);
+});
+
+function routFixture() {
+  const h = harness(), { context, token, pair, scene } = h;
+  const leader = token("leader", 0, 0), troop = token("troop", 0, 0, 2, 2);
+  pair(leader, troop);
+  for (const t of [leader, troop]) {
+    Object.assign(t.actor, { uuid: `Actor.${t.id}`, name: t.id,
+      system: { attributes: { hp: { value: 60, thresholds: t === troop ? [{ hp: 40 }, { hp: 20 }] : [] } },
+        traits: { value: t === troop ? ["troop"] : [] } } });
+  }
+  const combat = { uuid: "Combat.test", started: false, scene,
+    combatants: { contents: [leader, troop].map((t) => ({ id: t.id, actor: t.actor, token: t, tokens: [t] })) } };
+  context.game.combats.contents.push(combat);
+  context.game.messages = { contents: [] };
+  context.game.pf2e = { settings: { variants: { pwol: { enabled: false } } }, Check: { roll() {} } };
+  context.ChatMessage = { getSpeaker: () => ({}), async create(data) {
+    context.game.messages.contents.push({ ...data, getFlag: (scope, flag) => data.flags[scope][flag] });
+  } };
+  return { ...h, leader, troop, combat, messages: context.game.messages.contents };
+}
+
+test("rout works in initiative before round one and after leader reaches zero HP", async () => {
+  const { context, leader, messages } = routFixture();
+  const before = context.snapshot(leader.actor);
+  leader.actor.system.attributes.hp.value = 0;
+  await context.requestRout(leader.actor, before);
+  assert.equal(messages.length, 1);
+});
+
+test("rout retains its encounter when the referenced segment disappears during damage", async () => {
+  const { context, leader, troop, messages } = routFixture();
+  const before = JSON.parse(JSON.stringify(context.snapshot(troop.actor)));
+  leader.actor.items.contents = [];
+  troop.actor.system.attributes.hp.value = 39;
+  await context.requestRout(troop.actor, before);
+  assert.equal(messages.length, 1);
+});
+
+test("manual HP edit snapshots before PF2e resets a troop actor during update", async () => {
+  const { context, troop, messages } = routFixture();
+  class Actor {
+    async applyDamage() {}
+    async update(changes) {
+      this.system.attributes.hp.value = changes["system.attributes.hp.value"];
+      return this;
+    }
+  }
+  context.CONFIG.PF2E = { Actor: { documentClasses: { npc: Actor, character: Actor } } };
+  Object.setPrototypeOf(troop.actor, Actor.prototype);
+  context.installRoutWrappers();
+  await troop.actor.update({ "system.attributes.hp.value": 39 });
+  assert.equal(messages.length, 1);
+  await troop.actor.update({ "system.attributes.hp.value": 38 });
+  assert.equal(messages.length, 1);
+});
+
+for (const targetName of ["troop", "leader"]) test(`Toolbelt contextual damage clone triggers rout for ${targetName}`, async () => {
+  const h = routFixture(), { context, messages, combat } = h;
+  combat.started = true;
+  const target = h[targetName];
+  class Actor {
+    async update() { return this; }
+    async applyDamage({ token, damage }) {
+      // PF2e updates the persisted actor but returns the contextual clone.
+      token.actor.system.attributes.hp.value -= damage;
+      return this;
+    }
+  }
+  context.CONFIG.PF2E = { Actor: { documentClasses: { npc: Actor, character: Actor } } };
+  context.installRoutWrappers();
+  const clone = Object.assign(new Actor(), target.actor, { system: structuredClone(target.actor.system) });
+  await clone.applyDamage({ token: target, damage: targetName === "troop" ? 21 : 60,
+    item: { actor: { level: 7 } }, rollOptions: new Set(["origin:level:7"]) });
+  assert.equal(clone.system.attributes.hp.value, 60);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].flags["ts-pf2e-utility"].skirmishRout.dc, 23);
 });

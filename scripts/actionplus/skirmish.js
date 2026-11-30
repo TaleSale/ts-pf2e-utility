@@ -11,6 +11,16 @@ export function leaderCanCommand(leader) {
     && !actor.hasCondition?.("unconscious") && (actor.system?.attributes?.hp?.value ?? 1) > 0;
 }
 
+export function leaderMount(leader) {
+  if (!leader.actor?.getFlag?.(MODULE_ID, "ridingEnabled")) return null;
+  for (const item of leader.actor.items?.contents ?? []) {
+    if (!isActionPlusFeatureEnabled(item, "mountedCombat")) continue;
+    const uuid = item.getFlag(MODULE_ID, "mountedCombat")?.mountUuid;
+    if (uuid) return matchingTokens(leader.parent, { uuid })[0] ?? null;
+  }
+  return null;
+}
+
 function movementPairs(scene) {
   return skirmishPairs(scene).filter(({ segments }) => segments.some((s) => (s.actor?.system?.attributes?.hp?.value ?? 1) > 0)
     && !(game.combats?.contents ?? []).some((combat) => combat.scene?.id === scene.id
@@ -24,13 +34,13 @@ export function skirmishPairs(scene) {
       if (!["action", "feat"].includes(item.type) || !isActionPlusFeatureEnabled(item, "coInitiative")) continue;
       const config = item.getFlag(MODULE_ID, "coInitiative");
       if (!config?.leader) continue;
-      for (const member of config.members ?? []) {
+      for (const [memberIndex, member] of (config.members ?? []).entries()) {
         if (!member.troop) continue;
         let segments = matchingTokens(scene, member).filter((token) => token !== leader);
         // A token UUID selects its entire formation, never another formation of the same actor.
         const formation = segments.length === 1 && segments[0].flags?.pf2e?.troop?.id;
         if (formation) segments = scene.tokens.contents.filter((token) => token.flags?.pf2e?.troop?.id === formation);
-        if (segments.length) pairs.push({ leader, segments, bonds: member.bonds ?? [] });
+        if (segments.length) pairs.push({ leader, segments, bonds: member.bonds ?? [], item, memberIndex });
       }
     }
   }
@@ -69,12 +79,16 @@ export function installSkirmishMovement() {
   const original = cls.updateDocuments;
   cls.updateDocuments = function (updates = [], operation = {}) {
     const scene = operation.parent;
-    if (!scene?.tokens || operation.tsSkirmishPlacement) return original.call(this, updates, operation);
+    if (!scene?.tokens || operation.tsSkirmishPlacement || operation[`${MODULE_ID}.mountedCombat`]) return original.call(this, updates, operation);
     updates = foundry.utils.deepClone(updates);
     operation = { ...operation, movement: foundry.utils.deepClone(operation.movement ?? {}) };
     const pairs = movementPairs(scene);
     const carried = new Set();
-    for (const { leader, segments } of pairs) {
+    for (const pair of pairs) {
+      const { segments } = pair;
+      const mount = leaderMount(pair.leader);
+      for (const leader of [mount, pair.leader].filter(Boolean)) {
+      if (segments.some((segment) => segment.id === leader.id)) continue;
       if (carried.has(leader.id)) continue;
       const anchor = anchorFor(leader, segments);
       if (!anchor) continue;
@@ -93,23 +107,28 @@ export function installSkirmishMovement() {
           waypoints: movement.waypoints.map((point) => {
             previous = { ...previous, ...Object.fromEntries(Object.entries(point).filter(([, value]) => value !== undefined)) };
             return { ...previous, x: previous.x + dx, y: previous.y + dy,
+              elevation: previous.elevation + (leader.elevation - anchor.elevation),
               width: leader.width, height: leader.height, depth: leader.depth, shape: foundry.utils.deepClone(leader.shape) };
           }) };
-      } else Object.assign(target, { x: (change.x ?? anchor.x) + dx, y: (change.y ?? anchor.y) + dy, elevation: change.elevation ?? anchor.elevation });
+      } else Object.assign(target, { x: (change.x ?? anchor.x) + dx, y: (change.y ?? anchor.y) + dy,
+        elevation: (change.elevation ?? anchor.elevation) + (leader.elevation - anchor.elevation) });
+      }
     }
     // Validate before submitting the batch: do not leave a formation behind while its leader is rejected.
     for (const leader of new Set(pairs.map((pair) => pair.leader))) {
       if (carried.has(leader.id)) continue;
       const segments = pairs.filter((pair) => pair.leader === leader).flatMap((pair) => pair.segments);
-      const update = updates.find((u) => u._id === leader.id);
-      const path = operation.movement[leader.id]?.waypoints ?? (update && ("x" in update || "y" in update) ? [update] : []);
-      let previous = { x: leader.x, y: leader.y };
+      const mover = leaderMount(leader) ?? leader;
+      if (segments.some((s) => s.id === mover.id)) continue;
+      const update = updates.find((u) => u._id === mover.id);
+      const path = operation.movement[mover.id]?.waypoints ?? (update && ("x" in update || "y" in update) ? [update] : []);
+      let previous = { x: mover.x, y: mover.y };
       for (const point of path) {
         const next = { ...previous, ...point };
         const steps = Math.max(1, Math.ceil(Math.hypot(next.x - previous.x, next.y - previous.y) / ((scene.grid.size || 100) / 4)));
         for (let step = 1; step <= steps; step++) {
           const position = { ...next, x: previous.x + (next.x - previous.x) * step / steps, y: previous.y + (next.y - previous.y) * step / steps };
-          if (!insideSegments(leader, position, segments)) {
+          if (!insideSegments(mover, position, segments)) {
             ui.notifications.warn(localize("InsideTroop"));
             return Promise.resolve([]);
           }
@@ -127,19 +146,21 @@ async function syncSkirmishes() {
   for (const scene of game.scenes?.contents ?? []) {
     for (const pair of movementPairs(scene)) {
       const { leader, segments, bonds } = pair;
-      const anchor = anchorFor(leader, segments) ?? segments.find((s) => s.width >= leader.width && s.height >= leader.height);
+      const mount = leaderMount(leader);
+      const occupant = mount ?? leader;
+      const anchor = anchorFor(occupant, segments) ?? segments.find((s) => s.width >= occupant.width && s.height >= occupant.height);
       if (anchor) {
-        const position = insideSegments(leader, leader, segments) ? {} : { x: anchor.x, y: anchor.y };
-        if (leader.elevation !== anchor.elevation) position.elevation = anchor.elevation;
-        if (Object.keys(position).length) await leader.update(position, { animate: false, tsSkirmishPlacement: true });
+        const position = insideSegments(occupant, occupant, segments) ? {} : { x: anchor.x, y: anchor.y };
+        if (!mount && leader.elevation !== anchor.elevation) position.elevation = anchor.elevation;
+        if (Object.keys(position).length) await occupant.update(position, { animate: false, tsSkirmishPlacement: true });
+        // The document sort is used for hit testing as well as rendering in Foundry v14.
+        const sort = Math.max(...segments.map((s) => s.sort ?? 0), mount?.sort ?? 0) + 1;
+        if ((leader.sort ?? 0) < sort) await leader.update({ sort }, { tsSkirmishPlacement: true });
       }
-      const active = (game.combats?.contents ?? []).some((combat) => combat.scene?.id === scene.id
-        && combat.combatants.contents.some((c) => representsToken(c, leader))
-        && combat.combatants.contents.some((c) => segments.some((s) => representsToken(c, s))));
-      if (!active || !leaderCanCommand(leader)) continue;
+      if (!leaderCanCommand(leader)) continue;
       for (const actor of new Set(segments.map((s) => s.actor).filter(Boolean))) {
         if (!desired.has(actor)) desired.set(actor, new Set());
-        for (const bond of bonds) desired.get(actor).add(bond.uuid);
+        for (const bond of [...bonds, ...actor.getFlag?.(MODULE_ID, "skirmishBonds") ?? []]) desired.get(actor).add(bond.uuid);
       }
     }
   }
@@ -156,6 +177,7 @@ async function syncSkirmishes() {
       try { source = await fromUuid(uuid); } catch { continue; }
       if (source?.documentName !== "Item" || !["action", "feat"].includes(source.type)) continue;
       const data = source.toObject(); delete data._id;
+      if (actor.type === "npc" && data.type === "feat") data.type = "action";
       foundry.utils.setProperty(data, `flags.${MODULE_ID}.${GENERATED}`, uuid);
       await actor.createEmbeddedDocuments("Item", [data]);
     }
@@ -197,6 +219,6 @@ function schedule() {
 Hooks.once("init", installSkirmishMovement);
 for (const hook of ["ready", "canvasReady", "createToken", "deleteToken", "createCombatant", "deleteCombatant", "updateCombatant", "deleteCombat", "updateCombat"]) Hooks.on(hook, schedule);
 Hooks.on("updateActor", schedule);
-Hooks.on("updateToken", (_token, changes) => { if (changes.flags || "width" in changes || "height" in changes) schedule(); });
+Hooks.on("updateToken", (_token, changes, options) => { if (!options?.tsSkirmishPlacement && (changes.flags || "sort" in changes || "width" in changes || "height" in changes)) schedule(); });
 for (const hook of ["createItem", "updateItem", "deleteItem"]) Hooks.on(hook, (item) => { if (item.actor && ["action", "feat", "condition"].includes(item.type)) schedule(); });
 Hooks.on("refreshToken", refreshLeaderOrder);

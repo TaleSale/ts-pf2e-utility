@@ -4,6 +4,7 @@ import {
   closestFootprintCenterPair,
   coverLevelForForestDistance,
   forestIntervals,
+  segmentPolygonIntervals,
 } from "./obstructing-forest-geometry.js";
 
 const MODULE_ID = "ts-pf2e-utility";
@@ -215,9 +216,59 @@ async function calculateForestCover(context) {
   return level ? { distance, level } : null;
 }
 
+// Explicit spell-floor cover is independent of the optional forest setting.
+function spellCoverBetween(scene, origin, destination, levelId, bottom, top) {
+  const ranks = { lesser: 1, standard: 2, greater: 3, full: 4 };
+  let strongest = null;
+  for (const region of scene?.regions ?? []) {
+    const config = region.flags?.[MODULE_ID]?.spellFloor;
+    if (!ranks[config?.cover] || config.placement || config.enabled === false) continue;
+    const levels = Array.from(region._source?.levels ?? region.levels ?? [], entry => entry.id ?? entry);
+    if (levels.length && !levels.includes(levelId?.id ?? levelId)) continue;
+    const parameters = [0, 1];
+    for (const node of region.polygonTree ?? []) {
+      const points = node.points ?? [];
+      const polygon = Array.from({ length: points.length / 2 }, (_, i) => ({ x: points[i * 2], y: points[i * 2 + 1] }));
+      for (const interval of segmentPolygonIntervals(origin, destination, polygon)) parameters.push(...interval);
+    }
+    const elevation = region.elevation ?? {};
+    if (top !== bottom) for (const height of [elevation.bottom, elevation.top]) {
+      if (height != null) parameters.push(Math.max(0, Math.min(1, (height - bottom) / (top - bottom))));
+    }
+    parameters.sort((a, b) => a - b);
+    const crosses = parameters.some((end, i) => {
+      if (!i || end - parameters[i - 1] < 1e-7) return false;
+      const t = (end + parameters[i - 1]) / 2;
+      const z = bottom + (top - bottom) * t;
+      return (elevation.bottom == null || z >= elevation.bottom)
+        && (elevation.top == null || (elevation.topInclusive ? z <= elevation.top : z < elevation.top))
+        && region.polygonTree.testPoint({ x: origin.x + (destination.x - origin.x) * t, y: origin.y + (destination.y - origin.y) * t });
+    });
+    if (crosses && ranks[config.cover] > (ranks[strongest] ?? 0)) strongest = config.cover;
+  }
+  return strongest ? { level: strongest } : null;
+}
+
+async function calculateSpellCover(context) {
+  const origin = await resolveToken(context.origin?.token ?? context.token, context.origin?.actor ?? context.actor);
+  const target = await resolveToken(context.target?.token, context.target?.actor);
+  const scene = globalThis.canvas?.scene;
+  if (!scene || !origin || !target || origin === target || origin.document?.parent !== scene || target.document?.parent !== scene) return null;
+  if (tokenLevelId(origin) !== tokenLevelId(target)) return null;
+  const pair = closestFootprintCenters(origin, target);
+  return spellCoverBetween(scene, pair.origin, pair.destination, tokenLevelId(origin),
+    Number(origin.document.elevation ?? 0), Number(target.document.elevation ?? 0));
+}
+
 async function prepareRoll(check, context) {
-  if (!enabled() || !context || context.isReroll) return;
-  const cover = await calculateForestCover(context);
+  if (!context || context.isReroll) return;
+  const spellCover = await calculateSpellCover(context);
+  const forestCover = enabled() ? await calculateForestCover(context) : null;
+  if (spellCover?.level === "full" && context.type === "attack-roll") {
+    ui.notifications.warn(game.i18n.lang === "ru" ? "Цель за полным укрытием: атака заблокирована." : "The target has full cover: attack blocked.");
+    return false;
+  }
+  const cover = spellCover?.level !== "full" && (COVER_BONUSES[spellCover?.level] ?? 0) > (COVER_BONUSES[forestCover?.level] ?? 0) ? spellCover : forestCover;
   if (!cover) return;
   if (context.type === "attack-roll") await applyAttackCover(context, cover.level);
   else applyCheckBonus(check, context, cover.level);
@@ -226,7 +277,7 @@ async function prepareRoll(check, context) {
 function installCheckRollWrapper() {
   registerCheckRollWrapper("obstructing-forest", async function obstructingForestWrapper(wrapped, check, context, ...args) {
     try {
-      await prepareRoll(check, context);
+      if (await prepareRoll(check, context) === false) return null;
     } catch (error) {
       console.warn(`${MODULE_ID} | Obstructing forest cover calculation failed`, error);
     }

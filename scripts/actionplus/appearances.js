@@ -122,7 +122,7 @@ function activateListeners({ app, item, html, optionIndex, occurrenceIndex = 0 }
       const data = TextEditor.getDragEventData(event);
       if (data.type !== "Item") return;
       const effect = await Item.implementation.fromDropData(data);
-      if (effect?.type !== "effect") return ui.notifications.warn(localize("EffectOnly"));
+      if (!["effect", "action"].includes(effect?.type)) return ui.notifications.warn(localize("EffectOnly"));
       event.target.value = effect.sourceId || effect._stats?.compendiumSource || effect.uuid;
       panel.querySelector('[data-field="choiceFlag"]').value = "";
       panel.querySelector('[data-field="choiceValue"]').value = "";
@@ -338,18 +338,44 @@ function matchesEffect(effect, reference) {
   return ids.some((id) => id === reference || (!reference.includes(".") && id.split(".").at(-1) === reference));
 }
 
+function appearanceSources(actor) {
+  return [...(actor?.itemTypes?.effect ?? []), ...(actor?.itemTypes?.action ?? [])];
+}
+
+function rollOptionSelection(item, source, index) {
+  const prepared = item.rules?.find((rule) => rule.key === "RollOption" && rule.sourceIndex === index)
+    ?? item.rules?.find((rule) => rule.key === "RollOption" && rule.option === source.option);
+  const rule = prepared ?? source;
+  if (rule.ignored) return null;
+  const option = rule.option;
+  const selection = rule.selection ?? (Array.isArray(rule.suboptions) ? rule.suboptions[0]?.value : null);
+  if (selection == null) return null;
+  // Prepared roll options reflect predicates, disabled toggles and PF2e's default selection.
+  if (item.actor?.rollOptions) {
+    return item.actor.rollOptions[rule.domain ?? "all"]?.[`${option}:${selection}`] ? selection : null;
+  }
+  return (rule.alwaysActive || rule.value === true) ? selection : null;
+}
+
 function matchesChoice(effect, config) {
   if (!config.choiceValue) return true;
+  if (config.choiceFlag?.startsWith("rolloption:")) {
+    const option = config.choiceFlag.slice("rolloption:".length);
+    return (effect.system?.rules ?? []).some((rule, index) => rule.key === "RollOption" && rule.option === option
+      && String(rollOptionSelection(effect, rule, index) ?? "") === config.choiceValue);
+  }
   const selections = effect.flags?.pf2e?.rulesSelections ?? {};
   const rules = effect.system?.rules ?? [];
   const values = config.choiceFlag
     ? [selections[config.choiceFlag], ...rules.filter((rule) => rule.key === "ChoiceSet" && rule.flag === config.choiceFlag).map((rule) => rule.selection)]
     : [...Object.values(selections), ...rules.filter((rule) => rule.key === "ChoiceSet").map((rule) => rule.selection)];
-  return values.some((value) => value != null && String(value) === config.choiceValue);
+  if (values.some((value) => value != null && String(value) === config.choiceValue)) return true;
+  return !config.choiceFlag && rules.some((rule, index) => rule.key === "RollOption"
+    && String(rollOptionSelection(effect, rule, index) ?? "") === config.choiceValue);
 }
 
 function selectAutomaticAppearance(actor, appearances) {
-  return appearances.filter((config) => config.auto && config.effectUuid && (actor.itemTypes?.effect ?? []).some((effect) =>
+  return appearances.filter((config) => config.auto && config.effectUuid && appearanceSources(actor).some((effect) =>
     !effect.isExpired && !effect.system?.expired && matchesEffect(effect, config.effectUuid) && matchesChoice(effect, config)
   )).sort((a, b) => b.priority - a.priority || Number(Boolean(b.choiceValue)) - Number(Boolean(a.choiceValue)))[0];
 }
@@ -364,31 +390,41 @@ function mergeAppearanceChoices(entries) {
   return [...choices.values()];
 }
 
+async function getAppearanceChoices(item) {
+  const entriesByRule = [];
+  for (const rule of item?.system?.rules ?? []) {
+    let entries;
+    let flag;
+    if (rule.key === "RollOption") {
+      const prepared = item.rules?.find((entry) => entry.key === "RollOption" && entry.option === rule.option);
+      entries = Array.isArray(rule.suboptions) ? rule.suboptions : prepared?.getSelfSuboptions?.() ?? [];
+      flag = `rolloption:${rule.option}`;
+    } else if (rule.key === "ChoiceSet") {
+      const prepared = item.rules?.find((entry) => entry.key === "ChoiceSet" && (rule.flag ? entry.flag === rule.flag : entry.slug === rule.slug));
+      flag = rule.flag || prepared?.flag || "";
+      entries = Array.isArray(rule.choices) ? rule.choices : [];
+      if (!entries.length && prepared?.inflateChoices && item.actor) {
+        entries = await prepared.inflateChoices(item.actor.getRollOptions(), []);
+      }
+    } else continue;
+    for (const entry of entries) {
+      if (!["string", "number", "boolean"].includes(typeof entry.value)) continue;
+      entriesByRule.push({ flag, value: String(entry.value), label: game.i18n.localize(entry.label || String(entry.value)) });
+    }
+  }
+  return mergeAppearanceChoices(entriesByRule);
+}
+
 async function refreshChoices(panel, item) {
   const reference = panel.querySelector('[data-field="effectUuid"]').value.trim();
   const container = panel.querySelector(".ts-appearance-choices");
   container.replaceChildren();
   if (!reference || !panel.querySelector('[data-field="auto"]').checked) return;
   try {
-    const effect = (item.actor?.itemTypes?.effect ?? []).find((entry) => matchesEffect(entry, reference))
+    const effect = appearanceSources(item.actor).find((entry) => matchesEffect(entry, reference))
       ?? (reference.includes(".") ? await fromUuid(reference) : game.items?.get(reference));
     if (panel.querySelector('[data-field="effectUuid"]').value.trim() !== reference) return;
-    const rules = effect?.system?.rules?.filter((rule) => rule.key === "ChoiceSet") ?? [];
-    const entriesByRule = [];
-    for (const rule of rules) {
-      let entries = Array.isArray(rule.choices) ? rule.choices : [];
-      const prepared = effect.rules?.find((entry) => entry.key === "ChoiceSet" && (rule.flag ? entry.flag === rule.flag : entry.slug === rule.slug));
-      const flag = rule.flag || prepared?.flag || "";
-      if (!entries.length && prepared?.inflateChoices && effect.actor) {
-        entries = await prepared.inflateChoices(effect.actor.getRollOptions(), []);
-      }
-      for (const entry of entries) {
-        if (!["string", "number", "boolean"].includes(typeof entry.value)) continue;
-        const label = game.i18n.localize(entry.label || String(entry.value));
-        entriesByRule.push({ flag, value: String(entry.value), label });
-      }
-    }
-    const choices = mergeAppearanceChoices(entriesByRule);
+    const choices = await getAppearanceChoices(effect);
     if (panel.querySelector('[data-field="effectUuid"]').value.trim() !== reference || !choices.length) return;
     const flag = panel.querySelector('[data-field="choiceFlag"]');
     const value = panel.querySelector('[data-field="choiceValue"]');

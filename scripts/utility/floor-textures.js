@@ -1,4 +1,4 @@
-import { regionFloorOverlays, tokenInsideSpellFog, SPELL_FLOOR_FLAG } from "./spell-floors.js?v=20261116-floor-hazards-v8";
+import { regionFloorOverlays, tokenInsideSpellFog, SPELL_FLOOR_FLAG } from "./spell-floors.js?v=20261130-combined-floors-v9";
 import { MODULE_ID, i18nKey, t } from "../core.js";
 import {
   BASTION_TEXTURE_PRESET,
@@ -6,7 +6,7 @@ import {
   floorLoadingEnabled,
   resolvePresetTexture,
   TEXTURE_PRESET_CHANGE_HOOK,
-} from "./texture-presets.js?v=20261116-floor-hazards-v8";
+} from "./texture-presets.js?v=20261130-combined-floors-v9";
 import { installFogConcealment } from "./fog-visibility.js?v=20261026-spell-floors-v15";
 import { refreshFloorLightDepth } from "./floor-light-depth.js?v=20261102-brush-size-menu-v4";
 

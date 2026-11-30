@@ -43,7 +43,10 @@ function darknessVolumes(token, styles = [STYLE]) {
   }));
   for (const region of token?.parent?.regions ?? []) {
     const flag = region.flags?.[MODULE_ID]?.spellFloor;
-    if (!styles.includes(flag?.style) || flag.placement) continue;
+    const matches = Array.isArray(flag?.effects)
+      ? styles.some(style => flag.effects.includes(style === STYLE ? "greaterDarkness" : "darkness"))
+      : styles.includes(flag?.style);
+    if (!matches || flag.placement) continue;
     const levels = Array.from(region._source?.levels ?? region.levels ?? [], entry => entry.id ?? entry);
     if (levels.length && !levels.includes(token.level?.id ?? token.level)) continue;
     const contours = [...region.polygonTree].filter(node => node.points?.length >= 6).map(node =>
