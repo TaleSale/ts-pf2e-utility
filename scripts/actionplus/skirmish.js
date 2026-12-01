@@ -80,9 +80,14 @@ export function installSkirmishMovement() {
   cls.updateDocuments = function (updates = [], operation = {}) {
     const scene = operation.parent;
     if (!scene?.tokens || operation.tsSkirmishPlacement || operation[`${MODULE_ID}.mountedCombat`]) return original.call(this, updates, operation);
+    if (!updates.some((update) => "x" in update || "y" in update)
+      && !Object.values(operation.movement ?? {}).some((movement) => movement.waypoints?.length)) {
+      return original.call(this, updates, operation);
+    }
+    const pairs = movementPairs(scene);
+    if (!pairs.length) return original.call(this, updates, operation);
     updates = foundry.utils.deepClone(updates);
     operation = { ...operation, movement: foundry.utils.deepClone(operation.movement ?? {}) };
-    const pairs = movementPairs(scene);
     const carried = new Set();
     for (const pair of pairs) {
       const { segments } = pair;
@@ -141,7 +146,7 @@ export function installSkirmishMovement() {
 }
 
 async function syncSkirmishes() {
-  if (game.users.activeGM?.id !== game.user.id) return;
+  if (game.users.activeGM?.id !== game.user.id) { refreshLeaderOrder(); return; }
   const desired = new Map();
   for (const scene of game.scenes?.contents ?? []) {
     for (const pair of movementPairs(scene)) {
@@ -186,39 +191,77 @@ async function syncSkirmishes() {
 }
 
 const orderedTokens = new Map();
-function refreshLeaderOrder() {
+let renderScene = null;
+let renderPairs = null;
+let renderParticipants = new Set();
+function invalidateRenderPairs() {
+  renderPairs = null;
+}
+function refreshLeaderOrder(refreshedToken) {
   if (!globalThis.canvas?.ready) return;
-  const pairs = movementPairs(canvas.scene);
-  const current = new Set(pairs.map((pair) => pair.leader.object));
+  // refreshToken runs for every token, often every animation frame. Resolve
+  // actor abilities only after a document/encounter change, never per frame.
+  const rebuild = renderPairs === null || renderScene !== canvas.scene;
+  if (rebuild) {
+    renderScene = canvas.scene;
+    renderPairs = movementPairs(canvas.scene);
+    renderParticipants = new Set(renderPairs.flatMap(({ leader, segments }) => [leader, ...segments]));
+  } else if (refreshedToken && !renderParticipants.has(refreshedToken.document)) return;
+  const current = new Set(renderPairs.map((pair) => pair.leader.object));
   for (const [token, zIndex] of orderedTokens) {
-    if (token.destroyed || !token.mesh) continue;
+    if (token.destroyed || !token.mesh) { orderedTokens.delete(token); continue; }
     if (!current.has(token)) {
-      token.mesh.sort = token.document.sort;
-      token.zIndex = zIndex;
-      if (token.mesh.parent) token.mesh.parent.sortDirty = true;
-      if (token.parent) token.parent.sortDirty = true;
+      if (token.mesh.sort !== token.document.sort) {
+        token.mesh.sort = token.document.sort;
+        if (token.mesh.parent) token.mesh.parent.sortDirty = true;
+      }
+      if (token.zIndex !== zIndex) {
+        token.zIndex = zIndex;
+        if (token.parent) token.parent.sortDirty = true;
+      }
       orderedTokens.delete(token);
     }
   }
-  for (const { leader, segments } of pairs) {
+  for (const { leader, segments } of renderPairs) {
     const token = leader.object;
     if (!token?.mesh) continue;
     if (!orderedTokens.has(token)) orderedTokens.set(token, token.zIndex);
-    // Render above the formation without changing physical elevation or range measurements.
-    token.mesh.sort = Math.max(leader.sort ?? 0, ...segments.map((s) => (s.sort ?? 0) + 1));
-    token.mesh.parent && (token.mesh.parent.sortDirty = true);
-    token.zIndex = Math.max(token.zIndex ?? 0, ...segments.map((s) => (s.object?.zIndex ?? 0) + 1));
-    token.parent && (token.parent.sortDirty = true);
+    const sort = Math.max(leader.sort ?? 0, ...segments.map((s) => (s.sort ?? 0) + 1));
+    const zIndex = Math.max(token.zIndex ?? 0, ...segments.map((s) => (s.object?.zIndex ?? 0) + 1));
+    if (token.mesh.sort !== sort) {
+      token.mesh.sort = sort;
+      if (token.mesh.parent) token.mesh.parent.sortDirty = true;
+    }
+    if (token.zIndex !== zIndex) {
+      token.zIndex = zIndex;
+      if (token.parent) token.parent.sortDirty = true;
+    }
   }
 }
 
-let queue = Promise.resolve();
+let queue = null;
+let syncPending = false;
 function schedule() {
-  queue = queue.then(syncSkirmishes).catch((error) => console.error(`${MODULE_ID} | Skirmish`, error));
+  invalidateRenderPairs();
+  syncPending = true;
+  // At most one running pass and one pending pass, including events emitted by
+  // our own embedded-item updates. Do not accumulate an unbounded promise chain.
+  if (!queue) queue = Promise.resolve().then(async () => {
+    try {
+      while (syncPending) {
+        syncPending = false;
+        try { await syncSkirmishes(); }
+        catch (error) { console.error(`${MODULE_ID} | Skirmish`, error); }
+      }
+    } finally { queue = null; }
+  });
+  return queue;
 }
 Hooks.once("init", installSkirmishMovement);
 for (const hook of ["ready", "canvasReady", "createToken", "deleteToken", "createCombatant", "deleteCombatant", "updateCombatant", "deleteCombat", "updateCombat"]) Hooks.on(hook, schedule);
-Hooks.on("updateActor", schedule);
-Hooks.on("updateToken", (_token, changes, options) => { if (!options?.tsSkirmishPlacement && (changes.flags || "sort" in changes || "width" in changes || "height" in changes)) schedule(); });
+Hooks.on("updateActor", (_actor, changes) => {
+  if (changes.system || changes.flags || Object.keys(changes).some((key) => key.startsWith("system.") || key.startsWith("flags."))) schedule();
+});
+Hooks.on("updateToken", (_token, changes, options) => { if (!options?.tsSkirmishPlacement && (changes.flags || "sort" in changes || "width" in changes || "height" in changes || "actorId" in changes || "actorLink" in changes)) schedule(); });
 for (const hook of ["createItem", "updateItem", "deleteItem"]) Hooks.on(hook, (item) => { if (item.actor && ["action", "feat", "condition"].includes(item.type)) schedule(); });
 Hooks.on("refreshToken", refreshLeaderOrder);

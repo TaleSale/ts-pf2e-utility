@@ -591,8 +591,11 @@ Hooks.on("controlToken", (token, controlled) => {
 });
 Hooks.on("createToken", queueButtonRefresh);
 Hooks.on("deleteToken", queueButtonRefresh);
-Hooks.on("refreshToken", queueButtonRefresh);
-Hooks.on("updateToken", (_token, changed) => {
+Hooks.on("refreshToken", (token) => {
+  if (token.controlled) queueButtonRefresh();
+});
+Hooks.on("updateToken", (token, changed) => {
+  if (!token.object?.controlled) return;
   if (["x", "y", "width", "height", "hidden", "actorId"].some((key) => key in changed)) queueButtonRefresh();
 });
 Hooks.on("createAmbientLight", refreshButton);

@@ -307,6 +307,25 @@ function createFlatCheckRule(actor) {
   return rule;
 }
 
+// Movement needs our extra perception pass only where darkness boundaries exist.
+export function sceneHasDarkness(scene) {
+  if ((scene?.getFlag?.(MODULE_ID, "floorTextures")?.floors ?? [])
+    .some(floor => ["weather-darkness", STYLE].includes(floor.style) && floor.points?.length >= 3)) return true;
+  return Array.from(scene?.regions ?? []).some(region => {
+    const flag = region.flags?.[MODULE_ID]?.spellFloor;
+    if (!flag || flag.placement) return false;
+    return Array.isArray(flag.effects)
+      ? flag.effects.some(effect => ["darkness", "greaterDarkness"].includes(effect))
+      : ["weather-darkness", STYLE].includes(flag.style);
+  });
+}
+
+export function tokenNeedsDarknessRefresh(token, changed, scene) {
+  if (token?.parent?.id !== scene?.id || !sceneHasDarkness(scene)) return false;
+  const fields = ["x", "y", "elevation", "level", "width", "height", "rotation", "hidden", "light", "sight", "detectionModes", "actorId", "actorLink", "flags"];
+  return Object.keys(changed).some(key => fields.includes(key.split(".")[0]));
+}
+
 export function installDeepDarkness() {
   const prototype = CONFIG.Actor.documentClass.prototype;
   if (prototype._tsuDeepDarknessInstalled) return;
@@ -352,10 +371,22 @@ export function installDeepDarkness() {
   for (const event of ["createRegion", "updateRegion", "deleteRegion"]) Hooks.on(event, region => {
     if (region.parent?.id === canvas.scene?.id) refresh();
   });
-  Hooks.on("updateActor", refresh);
-  for (const event of ["createItem", "updateItem", "deleteItem", "createAmbientLight", "updateAmbientLight", "deleteAmbientLight", "updateToken"]) {
-    Hooks.on(event, refresh);
-  }
+  const actorOnScene = actor => canvas.tokens?.placeables?.some(token => token.actor === actor);
+  Hooks.on("updateActor", (actor, changed) => {
+    // A prototype-only update from token synchronization does not change the
+    // on-scene actor's senses or magical-light rules.
+    if (!Object.keys(changed).some(key => ["system", "flags"].includes(key.split(".")[0]))) return;
+    if (sceneHasDarkness(canvas.scene) && actorOnScene(actor)) refresh();
+  });
+  for (const event of ["createItem", "updateItem", "deleteItem"]) Hooks.on(event, item => {
+    if (sceneHasDarkness(canvas.scene) && actorOnScene(item.actor)) refresh();
+  });
+  for (const event of ["createAmbientLight", "updateAmbientLight", "deleteAmbientLight"]) Hooks.on(event, light => {
+    if (light.parent?.id === canvas.scene?.id && sceneHasDarkness(canvas.scene)) refresh();
+  });
+  Hooks.on("updateToken", (token, changed) => {
+    if (tokenNeedsDarknessRefresh(token, changed, canvas.scene)) refresh();
+  });
   refresh();
 }
 
